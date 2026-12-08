@@ -8,7 +8,8 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 from PIL import Image, ImageTk
 
 from . import APP_NAME
-from .orders import ROOT_MODELS
+from . import symbols
+from .orders import ROOT_MODELS, FieldResolver
 from .render import PT_MM, barcode_layout, decode_image
 from .symbols import SYMBOLOGIES
 from .template import (ELEMENT_TYPES, ROOT_LABELS, SPECIAL_FIELDS, LabelTemplate, TemplateStore, new_element,
@@ -159,6 +160,8 @@ class Designer:
         self.fonts = {}
         self.palette_drag = None
         self._building = False
+        self._resolver = None
+        self._check_after = None
 
         self.win = tk.Toplevel(master)
         self.win.title(f"Şablon Tasarımı - {self.tpl.name}")
@@ -651,6 +654,15 @@ class Designer:
             if el.get("symbology") != "qr":
                 self.choice(el, "symbology", "Tür", {k: v for k, v in SYMBOLOGIES.items() if k != "qr"})
             self.entry(el, "text", "Sabit değer")
+            warn = ttk.Label(self._grid, text="", foreground="#c5221f", wraplength=250)
+            warn.grid(row=self._row, column=0, columnspan=2, sticky="w")
+            self._row += 1
+
+            def bc_check():
+                if warn.winfo_exists():
+                    warn.config(text=symbols.check(el.get("text", ""), el.get("symbology", "code128")) or "")
+                    self.win.after(500, bc_check)
+            bc_check()
             if el.get("symbology") != "qr":
                 self.check(el, "show_text", "Yazıyı göster")
                 self.num(el, "font_size", "Yazı boyutu", 0.5)
@@ -720,13 +732,50 @@ class Designer:
         var.trace_add("write", lambda *a: self.set_prop(el, key, var.get()))
         self._row += 1
 
+    def resolver(self):
+        if self._resolver is None and self.client is not None:
+            try:
+                self._resolver = FieldResolver(self.client)
+            except Exception:
+                return None
+        return self._resolver
+
+    def path_error(self, raw: str) -> str:
+        fr = self.resolver()
+        if fr is None:
+            return ""
+        for p in split_paths(raw):
+            if p in SPECIAL_FIELDS:
+                continue
+            try:
+                err = fr.check(p)
+            except Exception as e:
+                return str(e)
+            if err:
+                return err
+        return ""
+
     def field_entry(self, el, images=False):
         self._label("Odoo alanı")
         row = ttk.Frame(self._grid)
         row.grid(row=self._row, column=1, sticky="ew", pady=3)
         var = tk.StringVar(value=el.get("field", ""))
         ttk.Entry(row, textvariable=var, width=16).pack(side="left", fill="x", expand=True)
-        var.trace_add("write", lambda *a: self.set_prop(el, "field", var.get()))
+        msg = ttk.Label(self._grid, text="", foreground="#c5221f", wraplength=250)
+        msg.grid(row=self._row + 1, column=0, columnspan=2, sticky="w")
+
+        def check():
+            self._check_after = None
+            if msg.winfo_exists():
+                msg.config(text=self.path_error(var.get()))
+
+        def changed(*_):
+            self.set_prop(el, "field", var.get())
+            if self._check_after:
+                self.win.after_cancel(self._check_after)
+            self._check_after = self.win.after(400, check)
+        var.trace_add("write", changed)
+        self.win.after(10, check)
 
         def pick():
             fp = FieldPicker(self.win, self.client, images=images)
@@ -734,7 +783,7 @@ class Designer:
             if fp.result:
                 var.set(fp.result)
         ttk.Button(row, text="Seç", width=5, command=pick).pack(side="left", padx=(4, 0))
-        self._row += 1
+        self._row += 2
 
     def check(self, el, key, label):
         var = tk.BooleanVar(value=bool(el.get(key)))
@@ -791,8 +840,19 @@ class Designer:
     def preview(self):
         from .preview import pdf_to_image
         from .render import TemplateRenderer
+        data = self.sample_data()
+        bad = []
+        for el in self.tpl.elements:
+            if el["type"] == "barcode":
+                value = str((data.get(el["id"]) if el.get("field") else "") or el.get("text", ""))
+                err = symbols.check(value, el.get("symbology", "code128"))
+                if err:
+                    bad.append(f"{value}: {err}")
+        if bad:
+            messagebox.showwarning(APP_NAME, "Barkod yerine yazı basılacak:\n\n" + "\n".join(bad),
+                                   parent=self.win)
         try:
-            pdf = TemplateRenderer(self.tpl).render_bytes(self.sample_data())
+            pdf = TemplateRenderer(self.tpl).render_bytes(data)
             img = pdf_to_image(pdf, 900, 640)
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e), parent=self.win)
@@ -819,6 +879,15 @@ class Designer:
         if err is not None:
             if err:
                 messagebox.showerror(APP_NAME, err, parent=self.win)
+            return False
+        from .service import check_template
+        try:
+            issues = check_template(self.client, self.tpl)
+        except Exception:
+            issues = {}
+        if issues and not messagebox.askyesno(
+                APP_NAME, "Şablonda hatalı öğeler var:\n\n" + "\n".join(sorted(set(issues.values()))[:10]) +
+                "\n\nHatalı alanlar etikette boş kalır. Yine de kaydedilsin mi?", parent=self.win):
             return False
         self.tpl.name = self.name_var.get().strip()
         self.store.save(self.tpl, self.original_name)

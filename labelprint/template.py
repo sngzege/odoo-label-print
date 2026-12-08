@@ -162,7 +162,7 @@ def default_template(name: str = "Ürün Etiketi 100x70") -> LabelTemplate:
     e = new_element
     tx, tw, vx, vw = 30.4, 68.6, 47.4, 50.0
     els = [
-        e("text", 2.5, 1.5, 40, 9, text="Product Label", font_size=9, bold=True),
+        e("text", 2.5, 1.5, 40, 9, text="Product Label", font_size=9, bold=True, key="title"),
         e("image", 70.5, 3.25, 26, 5.5, key="logo_right"),
         e("image", 58.5, 3.25, 9, 5.5, key="logo_left"),
         e("image", 2, 11.5, 27.4, 31, field="product.image_256, product.image_1920", key="image"),

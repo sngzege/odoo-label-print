@@ -15,11 +15,11 @@ from .discover import list_templates
 from .odoo import OdooClient
 from .orders import LabelLine
 from .preview import pdf_to_image
-from .printing import open_file, print_pdf
+from .printing import find_sumatra, list_printers, open_file, print_pdf
 from .service import (active_template, build_pdf, ensure_templates, first_run, import_from_odoo, load_order,
-                      renderer, resolve, safe_name, store, temp_path)
+                      renderer, resolve, safe_name, store, temp_path, template_dir_ok)
 from .settings import Settings, user_dir
-from .template import LabelTemplate, split_paths
+from .template import LabelTemplate, TemplateStore, split_paths
 
 
 UI_FONT = "TkDefaultFont"
@@ -258,6 +258,9 @@ class PrintPage(ttk.Frame):
         sb.pack(side="right", fill="y")
         self.tree.bind("<Button-1>", self.on_click)
         self.tree.bind("<Double-1>", self.on_double)
+        self.tree.bind("<Return>", lambda e: self.edit_copies(self.tree.focus()))
+        self.tree.bind("<F2>", lambda e: self.edit_copies(self.tree.focus()))
+        self.tree.bind("<KeyPress>", self.on_key)
         self.tree.bind("<space>", lambda e: self.toggle_focused())
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.schedule_preview())
 
@@ -318,11 +321,13 @@ class PrintPage(ttk.Frame):
 
         def work():
             info, lines = load_order(self.client, self.st, code)
-            return info, lines, resolve(self.client, tpl, lines)
+            errors = []
+            return info, lines, resolve(self.client, tpl, lines, errors), errors
 
         def ok(res):
-            info, lines, data = res
+            info, lines, data, errors = res
             self.busy(False)
+            self.show_field_errors(errors)
             self.code = info.sale_name or code
             self.lines, self.data = lines, data
             self.info.config(text="  |  ".join(p for p in (info.sale_name, info.partner) if p) or code)
@@ -347,8 +352,11 @@ class PrintPage(ttk.Frame):
         tpl, lines = self.tpl, self.lines
         self.busy(True)
 
+        errors = []
+
         def ok(data):
             self.busy(False)
+            self.show_field_errors(errors)
             if tpl is self.tpl:
                 self.data = data
                 self.schedule_preview()
@@ -359,7 +367,12 @@ class PrintPage(ttk.Frame):
             self.data = [{} for _ in self.lines]
             messagebox.showerror(APP_NAME, str(e))
 
-        run_bg(self, lambda: resolve(self.client, tpl, lines), ok, err)
+        run_bg(self, lambda: resolve(self.client, tpl, lines, errors), ok, err)
+
+    def show_field_errors(self, errors):
+        if errors:
+            messagebox.showwarning(APP_NAME, f"'{self.tpl.name}' şablonunda hatalı alanlar var, etikette boş kalır:"
+                                             "\n\n" + "\n".join(errors[:10]))
 
     def sample_for(self, tpl: LabelTemplate):
         if not self.lines or self.client is None:
@@ -436,21 +449,39 @@ class PrintPage(ttk.Frame):
                 self.update_row(int(iid))
 
     def on_double(self, event):
-        col = self.tree.identify_column(event.x)
         iid = self.tree.identify_row(event.y)
-        if not iid or col != f"#{len(self.COLS)}":
+        if iid and self.tree.identify_column(event.x) != "#0":
+            self.edit_copies(iid)
+
+    def on_key(self, event):
+        if event.char.isdigit() and self.tree.focus():
+            self.edit_copies(self.tree.focus(), event.char)
+            return "break"
+
+    def edit_copies(self, iid, initial: str | None = None):
+        if not iid:
             return
+        col = f"#{len(self.COLS)}"
+        self.tree.see(iid)
         bbox = self.tree.bbox(iid, col)
         if not bbox:
             return
         x, y, w, h = bbox
-        var = tk.StringVar(value=str(self.lines[int(iid)].copies))
-        ent = ttk.Entry(self.tree, textvariable=var, justify="center")
-        ent.place(x=x, y=y, width=w, height=h)
+        var = tk.StringVar(value=initial if initial is not None else str(self.lines[int(iid)].copies))
+        ent = ttk.Spinbox(self.tree, textvariable=var, from_=0, to=9999, increment=1, justify="center")
+        ent.place(x=x - 30, y=y, width=w + 30, height=h)
         ent.focus_set()
-        ent.select_range(0, "end")
+        if initial is None:
+            ent.select_range(0, "end")
+        else:
+            ent.icursor("end")
+
+        done = []
 
         def commit(_=None):
+            if done:
+                return
+            done.append(1)
             try:
                 self.lines[int(iid)].copies = max(0, int(var.get()))
             except ValueError:
@@ -458,9 +489,9 @@ class PrintPage(ttk.Frame):
             ent.destroy()
             self.update_row(int(iid))
 
-        ent.bind("<Return>", commit)
+        ent.bind("<Return>", lambda e: (commit(), self.tree.focus_set(), "break")[-1])
         ent.bind("<FocusOut>", commit)
-        ent.bind("<Escape>", lambda e: ent.destroy())
+        ent.bind("<Escape>", lambda e: (ent.destroy(), self.tree.focus_set()))
 
     def make(self, mode: str):
         if not self.lines:
@@ -486,21 +517,19 @@ class PrintPage(ttk.Frame):
         data = self.data if len(self.data) == len(self.lines) else None
 
         def ok(res):
-            pages, missing = res
+            pages, warnings = res
             self.busy(False)
-            if missing and not messagebox.askyesno(
-                    APP_NAME, "Şu ürünlerin Odoo'da görseli yok:\n\n" + "\n".join(missing[:15]) +
-                    ("\n..." if len(missing) > 15 else "") + "\n\nDevam edilsin mi?"):
+            if warnings and not messagebox.askyesno(
+                    APP_NAME, "\n\n".join(warnings) + "\n\nDevam edilsin mi?"):
                 self.update_status()
                 return
-            try:
-                if mode == "print":
-                    print_pdf(out, self.st.get("print", "sumatra_path"), self.st.get("print", "printer"))
-                    self.status.config(text=f"{pages} etiket yazıcıya gönderildi.")
-                else:
-                    self.status.config(text=f"{pages} etiket kaydedildi: {out}")
-            except Exception as e:
-                messagebox.showerror(APP_NAME, f"{e}\n\nPDF: {out}")
+            if mode != "print":
+                self.status.config(text=f"{pages} etiket kaydedildi: {out}")
+                return
+            self.busy(True, f"{pages} etiket yazıcıya gönderiliyor...")
+            run_bg(self, lambda: print_pdf(out, self.st.get("print", "sumatra_path"), self.st.get("print", "printer")),
+                   lambda target: (self.busy(False), self.status.config(text=f"{pages} etiket gönderildi: {target}")),
+                   lambda e: (self.busy(False, ""), messagebox.showerror(APP_NAME, f"{e}\n\nPDF: {out}")))
 
         def err(e):
             self.busy(False, "")
@@ -577,6 +606,8 @@ class SettingsPage(ttk.Frame):
             fv.set(str(self.st.template_dir()))
         ttk.Entry(folder, textvariable=fv).pack(side="left", fill="x", expand=True, padx=8)
         ttk.Button(folder, text="Gözat", command=self.browse_folder).pack(side="left")
+        ttk.Button(folder, text="Varsayılan", command=lambda: fv.set(str(user_dir() / "templates"))).pack(
+            side="left", padx=(6, 0))
 
         btns = ttk.Frame(frm, padding=(16, 0, 0, 0))
         btns.pack(side="right", fill="y")
@@ -726,8 +757,15 @@ class SettingsPage(ttk.Frame):
 
     def browse_folder(self):
         path = filedialog.askdirectory(parent=self)
-        if path:
-            self.vars[("template", "folder")].set(path)
+        if not path:
+            return
+        target = TemplateStore(Path(path))
+        current = store(self.st)
+        if not target.names() and current.names() and messagebox.askyesno(
+                APP_NAME, "Seçilen klasörde şablon yok. Mevcut şablonlar bu klasöre kopyalansın mı?", parent=self):
+            for name in current.names():
+                target.save(current.load(name))
+        self.vars[("template", "folder")].set(path)
 
     def _calibration_tab(self, nb):
         frm = self._form(nb)
@@ -771,7 +809,7 @@ class SettingsPage(ttk.Frame):
         try:
             renderer(self.st, active_template(self.st), self.cal_values()).render_test(out)
             if send:
-                print_pdf(out, self.vars[("print", "sumatra_path")].get(), self.vars[("print", "printer")].get())
+                print_pdf(out, self.st.get("print", "sumatra_path"), self.vars[("print", "printer")].get())
             else:
                 open_file(out)
         except Exception as e:
@@ -779,20 +817,17 @@ class SettingsPage(ttk.Frame):
 
     def _print_tab(self, nb):
         frm = self._form(nb)
-        self._row(frm, 0, "Yazıcı (boş: varsayılan)", ttk.Entry(frm, textvariable=self.var("print", "printer"),
-                                                                  width=36))
-        row = ttk.Frame(frm)
-        ttk.Entry(row, textvariable=self.var("print", "sumatra_path"), width=36).pack(side="left")
-        ttk.Button(row, text="Gözat", command=self.browse_sumatra).pack(side="left", padx=(6, 0))
-        self._row(frm, 1, "SumatraPDF", row)
-        self._row(frm, 2, "Tarih biçimi", ttk.Combobox(frm, textvariable=self.var("label", "date_format"),
+        pv = self.var("print", "printer")
+        self.printer_box = ttk.Combobox(frm, textvariable=pv, values=[""], width=40)
+        self._row(frm, 0, "Yazıcı (boş: varsayılan)", self.printer_box)
+        self._row(frm, 1, "Tarih biçimi", ttk.Combobox(frm, textvariable=self.var("label", "date_format"),
                                                        values=["%d-%m-%Y", "%d.%m.%Y", "%Y-%m-%d"], width=14))
+        exe = find_sumatra(self.st.get("print", "sumatra_path"))
+        ttk.Label(frm, foreground="#5f6368", text="Doğrudan yazdırma: hazır" if exe else
+                  "Doğrudan yazdırma bulunamadı, varsayılan PDF uygulaması kullanılır").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        run_bg(self, list_printers, lambda names: self.printer_box.configure(values=[""] + names), lambda e: None)
         return frm
-
-    def browse_sumatra(self):
-        path = filedialog.askopenfilename(parent=self, filetypes=[("SumatraPDF", "*.exe")])
-        if path:
-            self.vars[("print", "sumatra_path")].set(path)
 
     def _general_tab(self, nb):
         frm = self._form(nb)
@@ -807,6 +842,13 @@ class SettingsPage(ttk.Frame):
         return frm
 
     def save(self):
+        folder = self.vars[("template", "folder")].get().strip()
+        if folder:
+            try:
+                TemplateStore(Path(folder))
+            except OSError as e:
+                messagebox.showerror(APP_NAME, f"Şablon klasörüne erişilemiyor: {folder}\n{e}", parent=self)
+                return
         for (section, key), _ in self.vars.items():
             self.st.set(section, key, self.values()[(section, key)])
         for key, value in self.cal_values().items():
@@ -836,6 +878,10 @@ class App:
         self.print_page = PrintPage(root, self)
         self.settings_page = None
         self.print_page.pack(fill="both", expand=True)
+        if st.get("template", "folder") and not template_dir_ok(st):
+            root.after(500, lambda: messagebox.showwarning(
+                APP_NAME, f"Şablon klasörüne erişilemiyor:\n{st.get('template', 'folder')}\n\n"
+                          f"Yerel klasör kullanılıyor: {user_dir() / 'templates'}"))
         if check_updates:
             root.after(1500, lambda: self.check_update(True))
 
@@ -949,6 +995,7 @@ def ui_check(out: str) -> None:
         try:
             page.render_preview()
             status = "preview=ok" if page.photo else f"preview=fail {page.preview_lbl.cget('text')}"
+            status += f"\nsumatra={'yes' if find_sumatra() else 'no'}"
             with open(Path(out).with_suffix(".txt"), "a", encoding="utf-8") as f:
                 f.write(status + "\n")
             grab(out, root)

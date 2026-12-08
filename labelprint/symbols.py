@@ -78,3 +78,15 @@ def qr_matrix(value: str) -> list[list[bool]]:
     qr.make()
     n = qr.getModuleCount()
     return [[qr.isDark(r, c) for c in range(n)] for r in range(n)]
+
+
+def check(value: str, symbology: str) -> str | None:
+    if not value:
+        return None
+    if symbology == "ean13":
+        return None if ean13_digits(value) else "EAN-13 için 12 veya 13 haneli geçerli numara gerekir"
+    if symbology == "qr":
+        return None
+    if any(ord(c) > 126 or ord(c) < 32 for c in value):
+        return "Code 128 Türkçe veya özel karakter içeremez"
+    return None

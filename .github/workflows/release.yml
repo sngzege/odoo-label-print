@@ -41,6 +41,21 @@ jobs:
       - name: PyInstaller
         run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode --collect-data sv_ttk --collect-all pypdfium2 --collect-all pypdfium2_raw run.py
 
+      - name: SumatraPDF
+        shell: pwsh
+        run: |
+          $v = "3.6.1"
+          $dst = "dist\OdooLabelPrint\SumatraPDF"
+          New-Item -ItemType Directory -Force $dst | Out-Null
+          Invoke-WebRequest "https://www.sumatrapdfreader.org/dl/rel/$v/SumatraPDF-$v-64.zip" -OutFile sumatra.zip
+          Expand-Archive sumatra.zip -DestinationPath sumatra_tmp -Force
+          $exe = Get-ChildItem sumatra_tmp -Filter "SumatraPDF*.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { Write-Error "SumatraPDF bulunamadı"; exit 1 }
+          Copy-Item $exe.FullName "$dst\SumatraPDF.exe"
+          Invoke-WebRequest "https://www.gnu.org/licenses/gpl-3.0.txt" -OutFile "$dst\COPYING.txt"
+          Set-Content "$dst\README.txt" "SumatraPDF $v, GPLv3. Kaynak: https://github.com/sumatrapdfreader/sumatrapdf"
+          (Get-FileHash "$dst\SumatraPDF.exe" -Algorithm SHA256).Hash
+
       - name: Paket kontrolü
         shell: pwsh
         run: |
@@ -58,6 +73,7 @@ jobs:
           $info = Get-Content ($shot -replace '\.png$', '.txt')
           $info
           if (-not ($info -contains "preview=ok")) { Write-Error "Önizleme çalışmadı"; exit 1 }
+          if (-not ($info -contains "sumatra=yes")) { Write-Error "Doğrudan yazdırma paketlenmedi"; exit 1 }
 
       - name: Arayüz görüntüsü
         if: always()
@@ -96,6 +112,7 @@ jobs:
           Stop-Process -Name OdooLabelPrint -Force -ErrorAction SilentlyContinue
           $exe = Join-Path $dir "OdooLabelPrint.exe"
           if (-not (Test-Path $exe)) { Write-Error "Program dosyası yok"; exit 1 }
+          if (-not (Test-Path (Join-Path $dir "SumatraPDF\SumatraPDF.exe"))) { Write-Error "SumatraPDF kurulmadı"; exit 1 }
           $out = Join-Path $env:RUNNER_TEMP "kurulum_test.pdf"
           $r = Start-Process $exe -ArgumentList "demo","--out",$out -PassThru
           if (-not $r.WaitForExit(90000)) { $r.Kill(); Write-Error "Program zaman aşımı"; exit 1 }

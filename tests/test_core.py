@@ -8,7 +8,8 @@ from labelprint.discover import list_templates, scan_template
 from labelprint.odoo import OdooError, normalize_url
 from labelprint.orders import FieldResolver, collect_lines, find_order
 from labelprint.render import TemplateRenderer, barcode_layout
-from labelprint.service import build_pdf, ensure_templates, resolve
+from labelprint import printing
+from labelprint.service import build_pdf, check_template, ensure_templates, print_warnings, resolve
 from labelprint.settings import Settings
 from labelprint.template import (LabelTemplate, TemplateStore, default_template, new_element, split_paths,
                                  template_from_scan)
@@ -50,6 +51,21 @@ def test_bad_field_path():
     c = FakeClient()
     with pytest.raises(OdooError, match="x_missing"):
         FieldResolver(c).resolve(_lines(c), {"k": ["product.x_missing"]})
+    fr = FieldResolver(c, strict=False)
+    data = fr.resolve(_lines(c), {"k": ["product.x_missing", "product.default_code"]})
+    assert data[0]["k"] == "P-0001" and len(fr.errors) == 1
+    assert fr.check("picking.group_id.name") is None
+    assert "İlişkisel" in fr.check("product.name.x")
+    assert "Geçersiz" in fr.check("foo.bar")
+
+
+def test_bad_path_does_not_stop_printing(tmp_path, st):
+    c = FakeClient()
+    tpl = default_template()
+    next(el for el in tpl.elements if el.get("key") == "customer_ref")["field"] = "product.x_wrong"
+    pages, warnings = build_pdf(c, st, tpl, _lines(c), tmp_path / "x.pdf")
+    assert pages == 5 and any("x_wrong" in w for w in warnings)
+    assert "x_wrong" in list(check_template(c, tpl).values())[0]
 
 
 def test_resolve_default_template():
@@ -94,8 +110,8 @@ def test_build_pdf(tmp_path, st):
     c = FakeClient()
     tpl = default_template()
     lines = _lines(c)
-    pages, missing = build_pdf(c, st, tpl, lines, tmp_path / "x.pdf")
-    assert pages == 5 and missing == ["P-0002"]
+    pages, warnings = build_pdf(c, st, tpl, lines, tmp_path / "x.pdf")
+    assert pages == 5 and warnings == ["Görseli olmayan ürünler: P-0002"]
     for l in lines:
         l.selected = l.product_code == "P-0001"
     pages, _ = build_pdf(c, st, tpl, lines, tmp_path / "y.pdf")
@@ -169,3 +185,60 @@ def test_misc():
     assert split_paths("a.b, c.d|e.f") == ["a.b", "c.d", "e.f"]
     assert normalize_url("odoo.example.com/web#id=1") == "https://odoo.example.com"
     assert updater.is_newer("v1.0.1", "1.0.0") and not updater.is_newer("1.0.0", "1.0.0")
+
+
+def test_barcode_checks():
+    assert symbols.check("P-0001", "code128") is None
+    assert symbols.check("Ürün", "code128")
+    assert symbols.check("123", "ean13") and symbols.check("869000000000", "ean13") is None
+    tpl = LabelTemplate("t", 50, 30, [new_element("barcode", 0, 0, field="product.name", symbology="ean13")])
+    c = FakeClient()
+    lines = _lines(c)
+    warnings = print_warnings(tpl, lines, resolve(c, tpl, lines))
+    assert len(warnings) == 1 and "EAN-13" in warnings[0]
+    tpl.elements[0].update(field="", text="Ş-1", symbology="code128")
+    assert check_template(None, tpl)
+
+
+def test_migrate_legacy(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    from labelprint.settings import user_dir
+    (user_dir() / "assets").mkdir(parents=True, exist_ok=True)
+    from tests.fake_odoo import png
+    import base64
+    (user_dir() / "assets" / "logo_1.png").write_bytes(base64.b64decode(png()))
+    ini = tmp_path / "settings.ini"
+    ini.write_text("[template]\nname = Eski Etiket\nscanned = 1\n[fields]\ncustomer_ref = product.x_customer_code\n"
+                   "order_ref = picking.x_order_no|sale.client_order_ref\n[label]\nlogo_right = assets/logo_1.png\n"
+                   "title = Etiket\n", encoding="utf-8")
+    st = Settings(path=ini, base=tmp_path / "none.ini")
+    ts = ensure_templates(st)
+    assert ts.names() == ["Eski Etiket"] and st.get("template", "active") == "Eski Etiket"
+    els = {el.get("key"): el for el in ts.load("Eski Etiket").elements}
+    assert els["customer_ref"]["field"] == "product.x_customer_code"
+    assert els["order_ref"]["field"] == "picking.x_order_no, sale.client_order_ref"
+    assert els["logo_right"]["data"] and els["title"]["text"] == "Etiket"
+    assert st.get("template", "initialized") == "1"
+    ensure_templates(Settings(path=ini, base=tmp_path / "none.ini"))
+    assert ts.names() == ["Eski Etiket"]
+
+
+def test_printing_command(tmp_path, monkeypatch):
+    exe = tmp_path / "SumatraPDF" / "SumatraPDF.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+    monkeypatch.setattr(printing, "app_dir", lambda: tmp_path)
+    assert printing.find_sumatra() == exe
+    assert printing.find_sumatra(str(tmp_path / "none.exe")) == exe
+    cmd = printing.sumatra_command(exe, tmp_path / "a.pdf", "Zebra")
+    assert cmd[1:3] == ["-print-to", "Zebra"] and "noscale" in cmd
+    assert printing.sumatra_command(exe, tmp_path / "a.pdf")[1] == "-print-to-default"
+
+
+def test_migrate_skips_unscanned(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    ini = tmp_path / "settings.ini"
+    ini.write_text("[template]\nscanned = 0\n[fields]\nreference = product.default_code\n", encoding="utf-8")
+    st = Settings(path=ini, base=tmp_path / "none.ini")
+    ts = ensure_templates(st)
+    assert ts.names() == ["Ürün Etiketi 100x70"] and st.get("template", "initialized") != "1"
