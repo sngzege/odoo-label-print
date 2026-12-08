@@ -1,11 +1,9 @@
 # odoo-label-print
 
-Odoo satış siparişi veya transfer numarasından ürün etiketi (100 x 70 mm) oluşturur. İşaretlenen ürünlerin etiketleri PDF olarak indirilir veya yazdırılır. Etiket düzeni ve alanlar Odoo'daki etiket şablonundan okunur.
-
 ## Kurulum
 
 1. [Releases](https://github.com/sngzege/odoo-label-print/releases/latest) sayfasından `OdooLabelPrint_Setup_<sürüm>.exe` dosyasını indirip çalıştırın.
-2. Programı Başlat menüsünden açın ve Odoo bilgileriyle giriş yapın:
+2. Odoo bilgileriyle giriş yapın:
 
    | Alan | Değer |
    |---|---|
@@ -18,7 +16,7 @@ Odoo satış siparişi veya transfer numarasından ürün etiketi (100 x 70 mm) 
 
 ## Kullanım
 
-1. Sipariş (`S00123`), müşteri sipariş referansı veya transfer numarasını (`WH/OUT/00045`) yazıp **Getir**.
+1. Sipariş, müşteri sipariş referansı veya transfer numarasını yazıp **Getir**.
 2. Etiketi alınacak ürünleri işaretleyin. Etiket adedini değiştirmek için adet hücresine çift tıklayın.
 3. **PDF İndir**, **Önizle** veya **Yazdır**.
 
@@ -28,11 +26,9 @@ Baskıda kayma varsa: Ayarlar > **Kalibrasyon** > **Test Yazdır**. Çerçeve he
 
 | Ayar | Açıklama |
 |---|---|
-| Etiket genişliği / yüksekliği | Kâğıt boyutu (varsayılan 100 x 70 mm) |
+| Etiket genişliği / yüksekliği | Kâğıt boyutu |
 | Yatay / dikey kaydırma | + sağa / + aşağı |
 | Yatay / dikey ölçek | Baskı büyük veya küçük çıkıyorsa |
-
-Etiket yazıcılarında ölçeklendirmesiz baskı için Ayarlar > **Genel Ayarlar** bölümünde SumatraPDF yolu tanımlanabilir.
 
 ## Güncelleme
 
