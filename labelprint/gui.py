@@ -1,15 +1,59 @@
+import ctypes
 import math
+import sys
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
+from types import SimpleNamespace
 
 from . import APP_NAME, __version__, credentials, updater
 from .discover import list_templates, scan_template
 from .odoo import OdooClient
 from .printing import open_file, print_pdf
 from .service import apply_scan, build_pdf, load_order, renderer, safe_name, temp_path
+from .orders import LabelLine
 from .settings import FIELD_KEYS, FIELD_LABELS, Settings, user_dir
+
+
+UI_FONT = "TkDefaultFont"
+
+
+def _dpi_aware():
+    if sys.platform.startswith("win"):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def apply_style(root) -> str:
+    global UI_FONT
+    theme = ""
+    try:
+        import sv_ttk
+        sv_ttk.set_theme("light", root)
+        theme = "sun-valley-light"
+    except Exception:
+        try:
+            ttk.Style(root).theme_use("vista")
+            theme = "vista"
+        except tk.TclError:
+            pass
+    families = set(font.families(root))
+    UI_FONT = next((f for f in ("Segoe UI Variable Text", "Segoe UI", "Noto Sans", "DejaVu Sans")
+                    if f in families), font.nametofont("TkDefaultFont").actual("family"))
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont",
+                 "TkSmallCaptionFont", "TkIconFont", "TkTooltipFont"):
+        try:
+            font.nametofont(name).configure(family=UI_FONT, size=10)
+        except tk.TclError:
+            pass
+    return theme
 
 
 def run_bg(widget, fn, on_ok, on_err):
@@ -157,15 +201,13 @@ class TemplateDialog:
             ttk.Entry(frm, textvariable=var, width=58).grid(row=i, column=1, sticky="w", padx=(8, 0), pady=2)
             self.vars[key] = var
         row = len(FIELD_KEYS) + 2
-        ttk.Label(frm, text="Biçim: product | picking | sale | lot . alan  —  alternatifler | ile ayrılır",
-                  foreground="#777").grid(row=row, column=1, sticky="w", padx=(8, 0))
         self.logo_lbl = ttk.Label(frm, text=self._logo_text())
-        self.logo_lbl.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.logo_lbl.grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.status = ttk.Label(frm, text="", foreground="#555", wraplength=520)
-        self.status.grid(row=row + 2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.status.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         btns = ttk.Frame(frm)
-        btns.grid(row=row + 3, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        btns.grid(row=row + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(btns, text="Kaydet", command=self.save).pack(side="right")
         ttk.Button(btns, text="İptal", command=self.win.destroy).pack(side="right", padx=6)
         self.win.grab_set()
@@ -196,10 +238,10 @@ class TemplateDialog:
             elif auto and self.tpl_var.get():
                 self.do_scan()
             else:
-                self.status.config(text="Şablonu seçip Tara'ya basın.")
+                self.status.config(text="")
 
         def err(e):
-            self.status.config(text=f"{e}\nVarsayılan eşleştirme kullanılabilir.", foreground="#b00020")
+            self.status.config(text=str(e), foreground="#b00020")
 
         run_bg(self.win, lambda: list_templates(self.client), ok, err)
 
@@ -216,12 +258,7 @@ class TemplateDialog:
             for key, path in scan.fields.items():
                 self.vars[key].set(path)
             self.logo_lbl.config(text=self._logo_text(scan.logos))
-            found = ", ".join(FIELD_LABELS[k] for k in FIELD_KEYS if k in scan.fields) or "-"
-            missing = ", ".join(FIELD_LABELS[k] for k in FIELD_KEYS if k not in scan.fields)
-            text = f"Şablondan bulunan: {found}."
-            if missing:
-                text += f"\nVarsayılan kullanılan: {missing}."
-            self.status.config(text=text + "\nKontrol edip Kaydet'e basın.", foreground="#555")
+            self.status.config(text="")
 
         def err(e):
             self.btn_scan.state(["!disabled"])
@@ -356,7 +393,7 @@ class MainWindow(ttk.Frame):
     COLS = [("picking", "Transfer", 130), ("code", "Ürün Kodu", 130), ("name", "Ürün", 300),
             ("lot", "Lot/Seri", 110), ("qty", "Miktar", 80), ("copies", "Etiket Adedi", 95)]
 
-    def __init__(self, root, st: Settings, client: OdooClient):
+    def __init__(self, root, st: Settings, client: OdooClient, check_updates: bool = True):
         super().__init__(root, padding=10)
         self.root, self.st, self.client = root, st, client
         self.lines = []
@@ -377,13 +414,14 @@ class MainWindow(ttk.Frame):
         self.btn_fetch.pack(side="left")
         ttk.Label(top, text=f"{client.username} @ {client.db}", foreground="#666").pack(side="right")
 
-        self.info = ttk.Label(self, text="", font=("Segoe UI", 10, "bold"))
+        self.info = ttk.Label(self, text="", font=(UI_FONT, 11, "bold"))
         self.info.pack(fill="x", pady=(8, 4))
 
         tree_frame = ttk.Frame(self)
         tree_frame.pack(fill="both", expand=True)
+        self._tree_style()
         self.tree = ttk.Treeview(tree_frame, columns=[c[0] for c in self.COLS], show="tree headings",
-                                 selectmode="extended")
+                                 selectmode="extended", style="Labels.Treeview")
         self.tree.heading("#0", text="✓", command=self.toggle_all)
         self.tree.column("#0", width=44, minwidth=44, stretch=False, anchor="center")
         for key, title, width in self.COLS:
@@ -413,7 +451,28 @@ class MainWindow(ttk.Frame):
 
         self.status = ttk.Label(self, text="Hazır.", foreground="#555")
         self.status.pack(fill="x", pady=(6, 0))
-        root.after(1500, lambda: self.check_update(silent=True))
+        if check_updates:
+            root.after(1500, lambda: self.check_update(silent=True))
+
+    def _tree_style(self):
+        style = ttk.Style(self.root)
+
+        def strip(layout):
+            out = []
+            for name, opts in layout:
+                if name.endswith(".indicator"):
+                    continue
+                opts = dict(opts)
+                if "children" in opts:
+                    opts["children"] = strip(opts["children"])
+                out.append((name, opts))
+            return out
+
+        try:
+            style.layout("Labels.Treeview.Item", strip(style.layout("Treeview.Item")))
+        except tk.TclError:
+            pass
+        style.configure("Labels.Treeview", rowheight=30)
 
     def _menu(self):
         menubar = tk.Menu(self.root)
@@ -624,14 +683,7 @@ class MainWindow(ttk.Frame):
 
 def main(st: Settings | None = None):
     st = st or Settings()
-    root = tk.Tk()
-    root.title(f"{APP_NAME} {__version__}")
-    root.geometry("1000x580")
-    root.minsize(780, 420)
-    try:
-        ttk.Style().theme_use("vista")
-    except tk.TclError:
-        pass
+    root = _root()
     root.withdraw()
     dlg = LoginDialog(root, st)
     root.wait_window(dlg.win)
@@ -642,4 +694,48 @@ def main(st: Settings | None = None):
     win = MainWindow(root, st, dlg.client)
     if st.get("template", "scanned") != "1":
         root.after(200, lambda: win.open_template(auto=True))
+    root.mainloop()
+
+
+def _root():
+    _dpi_aware()
+    root = tk.Tk()
+    root.title(f"{APP_NAME} {__version__}")
+    root.geometry("1040x600")
+    root.minsize(800, 440)
+    apply_style(root)
+    return root
+
+
+def ui_check(out: str) -> None:
+    root = _root()
+    theme = apply_style(root)
+    Path(out).with_suffix(".txt").write_text(f"{theme}\n{UI_FONT}\n", encoding="utf-8")
+    st = Settings(path=Path(tempfile.gettempdir()) / "olp_uicheck.ini")
+    win = MainWindow(root, st, SimpleNamespace(username="demo", db="demo"), check_updates=False)
+    win.code_var.set("S00001")
+    win.info.config(text="S00001  |  Örnek Müşteri Şirketi")
+    win.lines = [
+        LabelLine(1, "P-0001", "Çelik gövde ışıklı pano 50L", 2, "Adet", 1, "WH/OUT/00001", None, "", 1, 2),
+        LabelLine(2, "P-0002", "Güneşlik bağlantı sacı", 3, "Adet", 1, "WH/OUT/00001", 3, "LOT-ĞÜŞİÖÇ", 1, 1, False),
+    ]
+    win.refresh()
+    win.update_status()
+
+    def shot():
+        dlg = CalibrationDialog(root, st)
+        dlg.win.geometry(f"+{root.winfo_rootx() + 520}+{root.winfo_rooty() + 120}")
+        root.update()
+        root.after(1200, lambda: grab(dlg))
+
+    def grab(dlg):
+        try:
+            from PIL import ImageGrab
+            x, y = root.winfo_rootx(), root.winfo_rooty()
+            ImageGrab.grab(bbox=(x - 10, y - 40, x + root.winfo_width() + 10, y + root.winfo_height() + 10)).save(out)
+        finally:
+            dlg.win.destroy()
+            root.destroy()
+
+    root.after(1500, shot)
     root.mainloop()

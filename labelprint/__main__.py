@@ -78,6 +78,11 @@ def cmd_demo(st, args):
     print(f"{pages} sayfa -> {args.out}")
 
 
+def cmd_uicheck(st, args):
+    from .gui import ui_check
+    ui_check(args.out)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="odoo-label-print")
     sub = p.add_subparsers(dest="cmd")
@@ -106,6 +111,10 @@ def main(argv=None):
     sp.add_argument("--image")
     sp.add_argument("--calibration", action="store_true", help="Kalibrasyon etiketi")
     sp.set_defaults(func=cmd_demo)
+
+    sp = sub.add_parser("uicheck")
+    sp.add_argument("--out", default="uicheck.png")
+    sp.set_defaults(func=cmd_uicheck)
 
     args = p.parse_args(argv)
     st = Settings()

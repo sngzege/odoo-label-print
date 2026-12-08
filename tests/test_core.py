@@ -56,14 +56,14 @@ def test_scan_template(tmp_path, st):
     assert list_templates(c)[0]["name"] == "Label 100x70"
     scan = scan_template(c, 5, tmp_path / "assets")
     assert scan.fields == {
-        "image": "product.image_256|product.image_1920",
+        "image": "product.image_256, product.image_1920",
         "reference": "product.default_code",
         "customer_ref": "product.x_customer_code",
         "description": "product.name",
         "transfer_ref": "picking.name",
         "po": "picking.group_id",
         "order_ref": "picking.x_order_no",
-        "barcode": "product.barcode|product.default_code",
+        "barcode": "product.barcode, product.default_code",
     }
     assert scan.logos == ["logo_1.png", "logo_2.png"]
     assert (tmp_path / "assets" / "logo_1.png").exists()

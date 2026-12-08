@@ -147,8 +147,8 @@ def scan_template(client: OdooClient, template_id: int, asset_dir: Path) -> Scan
         if info.key and info.key not in result.fields:
             path = info.path
             if info.key == "image" and path.endswith(".image_256"):
-                path += "|product.image_1920"
+                path += ", product.image_1920"
             if info.key == "barcode" and "default_code" not in path:
-                path += "|product.default_code"
+                path += ", product.default_code"
             result.fields[info.key] = path
     return result

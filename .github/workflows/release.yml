@@ -39,7 +39,7 @@ jobs:
           exit 0
 
       - name: PyInstaller
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode run.py
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode --collect-data sv_ttk run.py
 
       - name: Paket kontrolü
         shell: pwsh
@@ -50,6 +50,20 @@ jobs:
           $log = Join-Path $env:APPDATA "OdooLabelPrint\error.log"
           if (Test-Path $log) { Get-Content $log }
           if (-not (Test-Path $out)) { Write-Error "Paket çalışmadı"; exit 1 }
+          $shot = Join-Path $pwd "arayuz.png"
+          $u = Start-Process -FilePath "dist\OdooLabelPrint\OdooLabelPrint.exe" -ArgumentList "uicheck","--out",$shot -PassThru
+          if (-not $u.WaitForExit(90000)) { $u.Kill(); Write-Error "Arayüz zaman aşımı"; exit 1 }
+          if (Test-Path $log) { Get-Content $log }
+          if (-not (Test-Path ($shot -replace '\.png$', '.txt'))) { Write-Error "Arayüz açılmadı"; exit 1 }
+          Get-Content ($shot -replace '\.png$', '.txt')
+
+      - name: Arayüz görüntüsü
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arayuz
+          path: arayuz.png
+          if-no-files-found: ignore
 
       - name: Kurulum dosyası
         if: github.event_name != 'pull_request'

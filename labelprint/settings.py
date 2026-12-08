@@ -1,5 +1,6 @@
 import configparser
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -47,9 +48,9 @@ DEFAULTS = {
         "transfer_ref": "picking.name",
         "po": "picking.group_id",
         "order_ref": "sale.client_order_ref",
-        "barcode": "product.barcode|product.default_code",
+        "barcode": "product.barcode, product.default_code",
         "lot": "lot.name",
-        "image": "product.image_256|product.image_1920",
+        "image": "product.image_256, product.image_1920",
     },
     "label": {
         "title": "Product Label",
@@ -107,7 +108,7 @@ class Settings:
             self.cp.write(f)
 
     def field_paths(self) -> dict[str, list[str]]:
-        return {k: [p.strip() for p in self.get("fields", k).split("|") if p.strip()] for k in FIELD_KEYS}
+        return {k: [p.strip() for p in re.split(r"[,|]", self.get("fields", k)) if p.strip()] for k in FIELD_KEYS}
 
     def asset(self, key: str) -> Path | None:
         raw = self.get("label", key)
