@@ -1,7 +1,6 @@
 import base64
 import io
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from PIL import Image
 
@@ -79,7 +78,7 @@ def _classify(root: str, rest: list[str], last_ttype: str, is_image: bool, is_ba
     return ""
 
 
-def scan_template(client: OdooClient, template_id: int, asset_dir: Path) -> ScanResult:
+def scan_template(client: OdooClient, template_id: int) -> ScanResult:
     tpl = client.read(TEMPLATE_MODEL, [template_id], ["name"])
     if not tpl:
         raise OdooError(f"Şablon bulunamadı (id={template_id}).")
@@ -97,10 +96,6 @@ def scan_template(client: OdooClient, template_id: int, asset_dir: Path) -> Scan
     imf = {r["id"]: r for r in client.read("ir.model.fields", list(ids), ["name", "model", "relation", "ttype"])}
     lot_model = client.fields("stock.move.line").get("lot_id", {}).get("relation", "stock.production.lot")
 
-    asset_dir.mkdir(parents=True, exist_ok=True)
-    for old in asset_dir.glob("logo_*.*"):
-        old.unlink()
-
     for sec in sections:
         info = SectionInfo(sequence=sec.get("sequence") or 0, name=str(sec.get("name") or sec.get("display_name") or ""))
         result.sections.append(info)
@@ -111,12 +106,9 @@ def scan_template(client: OdooClient, template_id: int, asset_dir: Path) -> Scan
             for f in bin_fields:
                 if sec.get(f):
                     try:
-                        raw = base64.b64decode(sec[f])
-                        img = Image.open(io.BytesIO(raw))
-                        fp = asset_dir / f"logo_{len(result.logos) + 1}.{(img.format or 'png').lower()}"
-                        fp.write_bytes(raw)
-                        result.logos.append(fp.name)
-                        info.image_file = fp.name
+                        Image.open(io.BytesIO(base64.b64decode(sec[f]))).verify()
+                        result.logos.append(sec[f])
+                        info.image_file = f"logo_{len(result.logos)}"
                     except Exception:
                         pass
                     break

@@ -1,23 +1,33 @@
-import pytest
-from reportlab.lib.units import mm
+import json
+from datetime import date
 
-from labelprint import updater
+import pytest
+
+from labelprint import symbols, updater
 from labelprint.discover import list_templates, scan_template
 from labelprint.odoo import OdooError, normalize_url
 from labelprint.orders import FieldResolver, collect_lines, find_order
-from labelprint.render import LabelRenderer
-from labelprint.service import apply_scan, build_pdf
+from labelprint.render import TemplateRenderer, barcode_layout
+from labelprint.service import build_pdf, ensure_templates, resolve
 from labelprint.settings import Settings
+from labelprint.template import (LabelTemplate, TemplateStore, default_template, new_element, split_paths,
+                                 template_from_scan)
 from tests.fake_odoo import FakeClient
 
 
 @pytest.fixture
 def st(tmp_path):
-    return Settings(path=tmp_path / "settings.ini", base=tmp_path / "none.ini")
+    s = Settings(path=tmp_path / "settings.ini", base=tmp_path / "none.ini")
+    s.set("template", "folder", str(tmp_path / "templates"))
+    return s
 
 
 def _lines(c):
     return collect_lines(c, find_order(c, "S00001", ["outgoing"]))
+
+
+def _by_key(tpl, data):
+    return {el["key"]: data.get(el["id"]) for el in tpl.elements if el.get("key")}
 
 
 def test_find_and_collect():
@@ -36,80 +46,126 @@ def test_find_by_picking_and_missing():
         find_order(c, "XYZ", [])
 
 
-def test_resolver_defaults(st):
-    c = FakeClient()
-    data = {d["reference"]: d for d in FieldResolver(c).resolve(_lines(c), st.field_paths())}
-    a, b = data["P-0001"], data["P-0002"]
-    assert a["barcode"] == "P-0001" and b["barcode"] == "8690000000001"
-    assert a["po"] == "S00001" and a["order_ref"] == "PO-0001"
-    assert a["transfer_ref"] == "WH/OUT/00001" and a["lot"] == "LOT-1" and a["image"]
-
-
 def test_bad_field_path():
     c = FakeClient()
     with pytest.raises(OdooError, match="x_missing"):
-        FieldResolver(c).resolve(_lines(c), {"customer_ref": ["product.x_missing"]})
+        FieldResolver(c).resolve(_lines(c), {"k": ["product.x_missing"]})
 
 
-def test_scan_template(tmp_path, st):
+def test_resolve_default_template():
+    c = FakeClient()
+    tpl = default_template()
+    lines = _lines(c)
+    data = resolve(c, tpl, lines)
+    codes = [l.product_code for l in lines]
+    a = _by_key(tpl, data[codes.index("P-0001")])
+    b = _by_key(tpl, data[codes.index("P-0002")])
+    assert a["reference"] == "P-0001" and a["barcode"] == "P-0001" and b["barcode"] == "8690000000001"
+    assert a["po"] == "S00001" and a["order_ref"] == "PO-0001" and a["transfer_ref"] == "WH/OUT/00001"
+    assert a["lot"] == "LOT-1" and a["image"]
+    today_el = next(el for el in tpl.elements if el.get("field") == "today")
+    assert data[0][today_el["id"]] == date.today()
+
+
+def test_special_fields():
+    c = FakeClient()
+    tpl = LabelTemplate("t", 50, 30, [new_element("field", 0, 0, field="line.qty"),
+                                      new_element("field", 0, 6, field="line.uom")])
+    data = resolve(c, tpl, _lines(c))
+    assert [data[0][el["id"]] for el in tpl.elements] == ["2", "Units"]
+
+
+def test_scan_to_template():
     c = FakeClient()
     assert list_templates(c)[0]["name"] == "Label 100x70"
-    scan = scan_template(c, 5, tmp_path / "assets")
-    assert scan.fields == {
-        "image": "product.image_256, product.image_1920",
-        "reference": "product.default_code",
-        "customer_ref": "product.x_customer_code",
-        "description": "product.name",
-        "transfer_ref": "picking.name",
-        "po": "picking.group_id",
-        "order_ref": "picking.x_order_no",
-        "barcode": "product.barcode, product.default_code",
-    }
-    assert scan.logos == ["logo_1.png", "logo_2.png"]
-    assert (tmp_path / "assets" / "logo_1.png").exists()
-
-    apply_scan(st, scan)
-    assert st.get("label", "logo_right") == "assets/logo_1.png"
-    data = FieldResolver(c).resolve(_lines(c), st.field_paths())
-    a = next(d for d in data if d["reference"] == "P-0001")
+    scan = scan_template(c, 5)
+    assert scan.fields["customer_ref"] == "product.x_customer_code"
+    assert scan.fields["order_ref"] == "picking.x_order_no"
+    assert scan.fields["barcode"] == "product.barcode, product.default_code"
+    assert len(scan.logos) == 2
+    tpl = template_from_scan(scan)
+    els = {el.get("key"): el for el in tpl.elements}
+    assert els["logo_right"]["data"] == scan.logos[0] and els["logo_left"]["data"] == scan.logos[1]
+    a = _by_key(tpl, resolve(c, tpl, _lines(c))[0])
     assert a["customer_ref"] == "C-1" and a["order_ref"] == "ORD-77"
 
 
 def test_build_pdf(tmp_path, st):
     c = FakeClient()
-    out = tmp_path / "x.pdf"
-    pages, missing = build_pdf(c, st, _lines(c), out)
-    assert pages == 5 and missing == ["P-0002"]
-    assert out.stat().st_size > 1000
-
-
-def test_build_pdf_selected_only(tmp_path, st):
-    c = FakeClient()
+    tpl = default_template()
     lines = _lines(c)
+    pages, missing = build_pdf(c, st, tpl, lines, tmp_path / "x.pdf")
+    assert pages == 5 and missing == ["P-0002"]
     for l in lines:
         l.selected = l.product_code == "P-0001"
-    pages, _ = build_pdf(c, st, lines, tmp_path / "x.pdf")
+    pages, _ = build_pdf(c, st, tpl, lines, tmp_path / "y.pdf")
     assert pages == 2
 
 
-def test_calibration_page_and_transform(tmp_path):
-    r = LabelRenderer(calibration={"width_mm": 102, "height_mm": 72, "offset_x_mm": 1.5,
-                                   "offset_y_mm": -2, "scale_x_pct": 98, "scale_y_pct": 100})
-    assert (r.page_w, r.page_h) == (102, 72)
-    out = tmp_path / "c.pdf"
-    assert r.render_test(out) == 1
-    raw = out.read_bytes()
-    assert f"{102 * mm:.4g}".encode()[:5] in raw
+def test_store(tmp_path):
+    ts = TemplateStore(tmp_path / "t")
+    tpl = default_template("Şablon A")
+    ts.save(tpl)
+    assert ts.names() == ["Şablon A"] and (tmp_path / "t" / "Sablon_A.json").exists()
+    loaded = ts.load("Şablon A")
+    assert loaded.to_dict() == tpl.to_dict()
+    loaded.name = "B"
+    ts.save(loaded, "Şablon A")
+    assert ts.names() == ["B"]
+    assert ts.unique_name("B") == "B (2)"
+    ts.export_file("B", tmp_path / "b.json")
+    ts.delete("B")
+    assert ts.names() == []
+    assert ts.import_file(tmp_path / "b.json").name == "B"
+
+
+def test_from_dict_tolerant():
+    d = {"name": "x", "width_mm": 50, "height_mm": 30,
+         "elements": [{"type": "unknown"}, {"type": "text", "x": 1, "y": 1, "w": 5, "h": 5}]}
+    t = LabelTemplate.from_dict(json.loads(json.dumps(d)))
+    assert len(t.elements) == 1 and t.elements[0]["font_size"] == 8 and t.elements[0]["id"]
+
+
+def test_ensure_templates(st):
+    ts = ensure_templates(st)
+    assert ts.names() and st.get("template", "active") == ts.names()[0]
+
+
+def test_symbols():
+    assert symbols.ean13_digits("869000000000") == "8690000000005"
+    assert symbols.ean13_digits("8690000000004") is None
+    runs, total = symbols.ean13_bars("8690000000005")
+    assert total == 95 and runs[0] == (0, 1)
+    runs, total = symbols.code128_bars("P-0001")
+    assert total > 40 and runs
+    assert len(symbols.qr_matrix("P-0001")) == 21
+    el = new_element("barcode", 0, 0, 40, 12)
+    rects, text = barcode_layout(el, "P-0001")
+    assert rects and text[0] == "P-0001"
+    assert all(0 <= r[0] and r[0] + r[2] <= 40.01 for r in rects)
+    qr = new_element("barcode", 0, 0, 20, 10, symbology="qr")
+    rects, text = barcode_layout(qr, "X")
+    assert text is None and max(r[1] + r[3] for r in rects) <= 10.01
+
+
+def test_renderer_sizes(tmp_path):
+    tpl = LabelTemplate("t", 60, 40, [new_element("rect", 1, 1, 58, 38)])
+    r = TemplateRenderer(tpl, {"use_template_size": "1", "width_mm": 100, "height_mm": 70})
+    assert (r.page_w, r.page_h) == (60, 40)
+    r = TemplateRenderer(tpl, {"use_template_size": "0", "width_mm": 62, "height_mm": 42, "offset_x_mm": 1})
+    assert (r.page_w, r.page_h) == (62, 42)
+    assert r.render_test(tmp_path / "c.pdf") == 1
+    assert r.render_bytes({}).startswith(b"%PDF")
 
 
 def test_settings_roundtrip(st):
     st.set("calibration", "offset_x_mm", "-1,5")
     st.save()
     again = Settings(path=st.path, base=st.path.parent / "none.ini")
-    assert again.calibration()["offset_x_mm"] == -1.5
-    assert again.calibration()["height_mm"] == 70
+    assert again.calibration()["offset_x_mm"] == -1.5 and again.calibration()["height_mm"] == 70
 
 
 def test_misc():
+    assert split_paths("a.b, c.d|e.f") == ["a.b", "c.d", "e.f"]
     assert normalize_url("odoo.example.com/web#id=1") == "https://odoo.example.com"
     assert updater.is_newer("v1.0.1", "1.0.0") and not updater.is_newer("1.0.0", "1.0.0")

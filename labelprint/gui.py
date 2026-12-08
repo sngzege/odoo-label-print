@@ -1,5 +1,4 @@
 import ctypes
-import math
 import sys
 import tempfile
 import threading
@@ -8,13 +7,19 @@ from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
 from types import SimpleNamespace
 
+from PIL import ImageTk
+
 from . import APP_NAME, __version__, credentials, updater
-from .discover import list_templates, scan_template
+from .designer import Designer, style
+from .discover import list_templates
 from .odoo import OdooClient
-from .printing import open_file, print_pdf
-from .service import apply_scan, build_pdf, load_order, renderer, safe_name, temp_path
 from .orders import LabelLine
-from .settings import FIELD_KEYS, FIELD_LABELS, Settings, user_dir
+from .preview import pdf_to_image
+from .printing import open_file, print_pdf
+from .service import (active_template, build_pdf, ensure_templates, first_run, import_from_odoo, load_order,
+                      renderer, resolve, safe_name, store, temp_path)
+from .settings import Settings, user_dir
+from .template import LabelTemplate, split_paths
 
 
 UI_FONT = "TkDefaultFont"
@@ -177,353 +182,130 @@ class LoginDialog:
         run_bg(self.win, client.login, ok, err)
 
 
-class TemplateDialog:
-    def __init__(self, master, st: Settings, client: OdooClient, auto: bool = False):
-        self.st, self.client = st, client
-        self.saved = False
-        self.scan = None
-        self.win, frm = _dialog(master, "Şablon Eşleştirme")
-
-        top = ttk.Frame(frm)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew")
-        ttk.Label(top, text="Odoo etiket şablonu").pack(side="left")
-        self.tpl_var = tk.StringVar()
-        self.tpl_box = ttk.Combobox(top, textvariable=self.tpl_var, state="readonly", width=40)
-        self.tpl_box.pack(side="left", padx=6)
-        self.btn_scan = ttk.Button(top, text="Tara", command=self.do_scan)
-        self.btn_scan.pack(side="left")
-
-        ttk.Separator(frm).grid(row=1, column=0, columnspan=2, sticky="ew", pady=8)
-        self.vars = {}
-        for i, key in enumerate(FIELD_KEYS, start=2):
-            ttk.Label(frm, text=FIELD_LABELS[key]).grid(row=i, column=0, sticky="w", pady=2)
-            var = tk.StringVar(value=st.get("fields", key))
-            ttk.Entry(frm, textvariable=var, width=58).grid(row=i, column=1, sticky="w", padx=(8, 0), pady=2)
-            self.vars[key] = var
-        row = len(FIELD_KEYS) + 2
-        self.logo_lbl = ttk.Label(frm, text=self._logo_text())
-        self.logo_lbl.grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.status = ttk.Label(frm, text="", foreground="#555", wraplength=520)
-        self.status.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
-        btns = ttk.Frame(frm)
-        btns.grid(row=row + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(btns, text="Kaydet", command=self.save).pack(side="right")
-        ttk.Button(btns, text="İptal", command=self.win.destroy).pack(side="right", padx=6)
-        self.win.grab_set()
-        self.templates = []
-        self.load_templates(auto)
-
-    def _logo_text(self, logos=None):
-        if logos is None:
-            logos = [p for p in (self.st.get("label", "logo_right"), self.st.get("label", "logo_left")) if p]
-        return f"Başlık logoları: {len(logos)} adet" if logos else "Başlık logoları: yok"
-
-    def load_templates(self, auto):
-        self.status.config(text="Şablonlar okunuyor...")
-        self.btn_scan.state(["disabled"])
-
-        def ok(rows):
-            self.templates = rows
-            names = [r["name"] for r in rows]
-            self.tpl_box["values"] = names
-            current = self.st.get("template", "name")
-            if current in names:
-                self.tpl_box.set(current)
-            elif len(names) == 1:
-                self.tpl_box.set(names[0])
-            self.btn_scan.state(["!disabled"])
-            if not names:
-                self.status.config(text="Odoo'da etiket şablonu yok. Varsayılan eşleştirme kullanılır.")
-            elif auto and self.tpl_var.get():
-                self.do_scan()
-            else:
-                self.status.config(text="")
-
-        def err(e):
-            self.status.config(text=str(e), foreground="#b00020")
-
-        run_bg(self.win, lambda: list_templates(self.client), ok, err)
-
-    def do_scan(self):
-        tpl = next((t for t in self.templates if t["name"] == self.tpl_var.get()), None)
-        if not tpl:
-            return
-        self.btn_scan.state(["disabled"])
-        self.status.config(text="Şablon taranıyor...", foreground="#555")
-
-        def ok(scan):
-            self.btn_scan.state(["!disabled"])
-            self.scan = scan
-            for key, path in scan.fields.items():
-                self.vars[key].set(path)
-            self.logo_lbl.config(text=self._logo_text(scan.logos))
-            self.status.config(text="")
-
-        def err(e):
-            self.btn_scan.state(["!disabled"])
-            self.status.config(text=str(e), foreground="#b00020")
-
-        run_bg(self.win, lambda: scan_template(self.client, tpl["id"], user_dir() / "assets"), ok, err)
-
-    def save(self):
-        if self.scan:
-            apply_scan(self.st, self.scan)
-        for key, var in self.vars.items():
-            self.st.set("fields", key, var.get().strip())
-        self.st.set("template", "scanned", "1")
-        self.st.save()
-        self.saved = True
-        self.win.destroy()
 
 
-class CalibrationDialog:
-    FIELDS = [
-        ("width_mm", "Etiket genişliği (mm)"),
-        ("height_mm", "Etiket yüksekliği (mm)"),
-        ("offset_x_mm", "Yatay kaydırma (mm, + sağa)"),
-        ("offset_y_mm", "Dikey kaydırma (mm, + aşağı)"),
-        ("scale_x_pct", "Yatay ölçek (%)"),
-        ("scale_y_pct", "Dikey ölçek (%)"),
-    ]
-    DEFAULTS = {"width_mm": 100, "height_mm": 70, "offset_x_mm": 0, "offset_y_mm": 0,
-                "scale_x_pct": 100, "scale_y_pct": 100}
+def _tree_style(root, name: str, rowheight: int = 30):
+    st = ttk.Style(root)
 
-    def __init__(self, master, st: Settings):
-        self.st = st
-        self.win, frm = _dialog(master, "Kalibrasyon")
-        cal = st.calibration()
-        self.vars = {}
-        for i, (key, label) in enumerate(self.FIELDS):
-            ttk.Label(frm, text=label).grid(row=i, column=0, sticky="w", pady=3)
-            var = tk.StringVar(value=f"{cal[key]:g}")
-            ttk.Spinbox(frm, textvariable=var, from_=-50, to=500, increment=0.5, width=10).grid(
-                row=i, column=1, sticky="w", padx=(8, 0), pady=3)
-            self.vars[key] = var
-        n = len(self.FIELDS)
-        ttk.Label(frm, foreground="#777", wraplength=360, justify="left", text=(
-            "Test etiketini yazdırın. Çerçeve her kenardan 1 mm içeride olmalıdır. "
-            "Baskı sağa kaymışsa yatay kaydırmayı eksi, aşağı kaymışsa dikey kaydırmayı eksi yönde girin.")
-        ).grid(row=n, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        btns = ttk.Frame(frm)
-        btns.grid(row=n + 1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Button(btns, text="Varsayılan", command=self.reset).pack(side="left")
-        ttk.Button(btns, text="Test Önizle", command=lambda: self.test(False)).pack(side="left", padx=4)
-        ttk.Button(btns, text="Test Yazdır", command=lambda: self.test(True)).pack(side="left")
-        ttk.Button(btns, text="Kaydet", command=self.save).pack(side="right")
-        ttk.Button(btns, text="İptal", command=self.win.destroy).pack(side="right", padx=6)
-        self.win.grab_set()
+    def strip(layout):
+        out = []
+        for item, opts in layout:
+            if item.endswith(".indicator"):
+                continue
+            opts = dict(opts)
+            if "children" in opts:
+                opts["children"] = strip(opts["children"])
+            out.append((item, opts))
+        return out
 
-    def values(self) -> dict:
-        return {k: _num(v.get(), self.DEFAULTS[k]) for k, v in self.vars.items()}
-
-    def reset(self):
-        for k, v in self.DEFAULTS.items():
-            self.vars[k].set(str(v))
-
-    def test(self, send: bool):
-        out = temp_path("kalibrasyon")
-        try:
-            renderer(self.st, self.values()).render_test(out)
-            if send:
-                print_pdf(out, self.st.get("print", "sumatra_path"), self.st.get("print", "printer"))
-            else:
-                open_file(out)
-        except Exception as e:
-            messagebox.showerror(APP_NAME, str(e), parent=self.win)
-
-    def save(self):
-        vals = self.values()
-        if vals["width_mm"] <= 0 or vals["height_mm"] <= 0 or vals["scale_x_pct"] <= 0 or vals["scale_y_pct"] <= 0:
-            messagebox.showerror(APP_NAME, "Boyut ve ölçek sıfırdan büyük olmalıdır.", parent=self.win)
-            return
-        for k, v in vals.items():
-            self.st.set("calibration", k, f"{v:g}")
-        self.st.save()
-        self.win.destroy()
+    try:
+        st.layout(f"{name}.Item", strip(st.layout("Treeview.Item")))
+    except tk.TclError:
+        pass
+    st.configure(name, rowheight=rowheight)
+    return name
 
 
-class GeneralDialog:
-    def __init__(self, master, st: Settings):
-        self.st = st
-        self.win, frm = _dialog(master, "Genel Ayarlar")
-        self.vars = {}
+class PrintPage(ttk.Frame):
+    COLS = [("picking", "Transfer", 120), ("code", "Ürün Kodu", 120), ("name", "Ürün", 260),
+            ("lot", "Lot/Seri", 100), ("qty", "Miktar", 70), ("copies", "Adet", 60)]
 
-        def row(i, label, section, key, widget="entry", values=None):
-            ttk.Label(frm, text=label).grid(row=i, column=0, sticky="w", pady=3)
-            var = tk.StringVar(value=st.get(section, key))
-            if widget == "combo":
-                w = ttk.Combobox(frm, textvariable=var, values=values, width=34)
-            else:
-                w = ttk.Entry(frm, textvariable=var, width=36)
-            w.grid(row=i, column=1, sticky="w", padx=(8, 0), pady=3)
-            self.vars[(section, key)] = var
-            return w
-
-        row(0, "Transfer türleri", "source", "picking_types", "combo", ["outgoing", "all", "outgoing,internal"])
-        row(1, "Varsayılan etiket adedi", "source", "default_copies", "combo", ["quantity", "1"])
-        row(2, "Etiket başlığı", "label", "title")
-        row(3, "Tarih biçimi", "label", "date_format", "combo", ["%d-%m-%Y", "%d.%m.%Y", "%Y-%m-%d"])
-        row(4, "Yazıcı adı (boş: varsayılan)", "print", "printer")
-        row(5, "SumatraPDF yolu (isteğe bağlı)", "print", "sumatra_path")
-        ttk.Button(frm, text="Gözat", command=self.browse).grid(row=5, column=2, padx=(4, 0))
-        ttk.Label(frm, foreground="#777", wraplength=420, justify="left", text=(
-            "quantity: ürün miktarı kadar etiket, 1: her satır için bir etiket. "
-            "SumatraPDF tanımlıysa ölçeklendirme olmadan yazdırılır.")).grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        btns = ttk.Frame(frm)
-        btns.grid(row=7, column=0, columnspan=3, sticky="e", pady=(10, 0))
-        ttk.Button(btns, text="Kaydet", command=self.save).pack(side="right")
-        ttk.Button(btns, text="İptal", command=self.win.destroy).pack(side="right", padx=6)
-        self.win.grab_set()
-
-    def browse(self):
-        path = filedialog.askopenfilename(parent=self.win, filetypes=[("SumatraPDF", "*.exe")])
-        if path:
-            self.vars[("print", "sumatra_path")].set(path)
-
-    def save(self):
-        for (section, key), var in self.vars.items():
-            self.st.set(section, key, var.get().strip())
-        self.st.save()
-        self.win.destroy()
-
-
-class MainWindow(ttk.Frame):
-    COLS = [("picking", "Transfer", 130), ("code", "Ürün Kodu", 130), ("name", "Ürün", 300),
-            ("lot", "Lot/Seri", 110), ("qty", "Miktar", 80), ("copies", "Etiket Adedi", 95)]
-
-    def __init__(self, root, st: Settings, client: OdooClient, check_updates: bool = True):
-        super().__init__(root, padding=10)
-        self.root, self.st, self.client = root, st, client
-        self.lines = []
+    def __init__(self, master, app):
+        super().__init__(master, padding=(16, 12))
+        self.app = app
+        self.st, self.client = app.st, app.client
+        self.lines: list[LabelLine] = []
+        self.data: list[dict] = []
         self.code = ""
-        self.img_off, self.img_on = _checkbox_images(root)
-        self.pack(fill="both", expand=True)
-        self._menu()
+        self.tpl: LabelTemplate | None = None
+        self.photo = None
+        self._after = None
+        self.img_off, self.img_on = _checkbox_images(master)
 
         top = ttk.Frame(self)
         top.pack(fill="x")
-        ttk.Label(top, text="Sipariş / Transfer No:").pack(side="left")
+        ttk.Label(top, text="Sipariş / Sevkiyat No").pack(side="left")
         self.code_var = tk.StringVar()
         ent = ttk.Entry(top, textvariable=self.code_var, width=28)
-        ent.pack(side="left", padx=6)
+        ent.pack(side="left", padx=8)
         ent.bind("<Return>", lambda e: self.fetch())
         ent.focus_set()
         self.btn_fetch = ttk.Button(top, text="Getir", command=self.fetch)
         self.btn_fetch.pack(side="left")
-        ttk.Label(top, text=f"{client.username} @ {client.db}", foreground="#666").pack(side="right")
-
+        ttk.Button(top, text="Düzenle", command=app.show_settings).pack(side="right")
         self.info = ttk.Label(self, text="", font=(UI_FONT, 11, "bold"))
-        self.info.pack(fill="x", pady=(8, 4))
+        self.info.pack(fill="x", pady=(10, 6))
 
-        tree_frame = ttk.Frame(self)
-        tree_frame.pack(fill="both", expand=True)
-        self._tree_style()
-        self.tree = ttk.Treeview(tree_frame, columns=[c[0] for c in self.COLS], show="tree headings",
-                                 selectmode="extended", style="Labels.Treeview")
+        paned = ttk.PanedWindow(self, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+        left = ttk.Frame(paned)
+        right = ttk.Frame(paned, padding=(12, 0, 0, 0))
+        paned.add(left, weight=3)
+        paned.add(right, weight=2)
+        self.after(80, lambda: paned.sashpos(0, int(paned.winfo_width() * 0.56)) if paned.winfo_width() > 1 else None)
+
+        self.tree = ttk.Treeview(left, columns=[c[0] for c in self.COLS], show="tree headings",
+                                 selectmode="browse", style=_tree_style(master, "Labels.Treeview"))
         self.tree.heading("#0", text="✓", command=self.toggle_all)
         self.tree.column("#0", width=44, minwidth=44, stretch=False, anchor="center")
         for key, title, width in self.COLS:
             self.tree.heading(key, text=title)
-            anchor = "center" if key in ("qty", "copies") else "w"
-            self.tree.column(key, width=width, anchor=anchor, stretch=key == "name")
-        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+            self.tree.column(key, width=width, anchor="center" if key in ("qty", "copies") else "w",
+                             stretch=key == "name")
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.tree.bind("<Button-1>", self.on_click)
         self.tree.bind("<Double-1>", self.on_double)
-        self.tree.bind("<space>", lambda e: self.toggle_selected())
+        self.tree.bind("<space>", lambda e: self.toggle_focused())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.schedule_preview())
+
+        head = ttk.Frame(right)
+        head.pack(fill="x")
+        ttk.Label(head, text="Şablon").pack(side="left")
+        self.tpl_var = tk.StringVar()
+        self.tpl_box = ttk.Combobox(head, textvariable=self.tpl_var, state="readonly")
+        self.tpl_box.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.tpl_box.bind("<<ComboboxSelected>>", lambda e: self.change_template())
+        self.preview_box = tk.Frame(right, background="#e9ebee")
+        self.preview_box.pack(fill="both", expand=True, pady=(8, 0))
+        self.preview_lbl = tk.Label(self.preview_box, background="#e9ebee")
+        self.preview_lbl.place(relx=0.5, rely=0.5, anchor="center")
+        self.preview_box.bind("<Configure>", lambda e: self.schedule_preview())
 
         bar = ttk.Frame(self)
-        bar.pack(fill="x", pady=(8, 0))
-        ttk.Button(bar, text="Tümünü Seç", command=lambda: self.set_all(True)).pack(side="left")
-        ttk.Button(bar, text="Seçimi Kaldır", command=lambda: self.set_all(False)).pack(side="left", padx=4)
-        ttk.Button(bar, text="Adet = 1", command=self.copies_one).pack(side="left")
-        ttk.Button(bar, text="Adet = Miktar", command=self.copies_qty).pack(side="left", padx=4)
-        self.btn_print = ttk.Button(bar, text="Yazdır", command=lambda: self.make("print"))
+        bar.pack(fill="x", pady=(12, 0))
+        self.status = ttk.Label(bar, text="", foreground="#5f6368")
+        self.status.pack(side="left")
+        self.btn_print = ttk.Button(bar, text="Yazdır", style=style("Accent.TButton"),
+                                    command=lambda: self.make("print"))
         self.btn_print.pack(side="right")
         self.btn_save = ttk.Button(bar, text="PDF İndir", command=lambda: self.make("save"))
-        self.btn_save.pack(side="right", padx=4)
-        self.btn_preview = ttk.Button(bar, text="Önizle", command=lambda: self.make("preview"))
-        self.btn_preview.pack(side="right")
+        self.btn_save.pack(side="right", padx=8)
+        self.reload_templates()
 
-        self.status = ttk.Label(self, text="Hazır.", foreground="#555")
-        self.status.pack(fill="x", pady=(6, 0))
-        if check_updates:
-            root.after(1500, lambda: self.check_update(silent=True))
+    def reload_templates(self):
+        ts = ensure_templates(self.st)
+        names = ts.names()
+        self.tpl_box["values"] = names
+        active = self.st.get("template", "active")
+        self.tpl_var.set(active)
+        old = self.tpl.to_dict() if self.tpl else None
+        self.tpl = ts.load(active)
+        if old != self.tpl.to_dict():
+            self.resolve_data()
+        self.schedule_preview()
 
-    def _tree_style(self):
-        style = ttk.Style(self.root)
-
-        def strip(layout):
-            out = []
-            for name, opts in layout:
-                if name.endswith(".indicator"):
-                    continue
-                opts = dict(opts)
-                if "children" in opts:
-                    opts["children"] = strip(opts["children"])
-                out.append((name, opts))
-            return out
-
-        try:
-            style.layout("Labels.Treeview.Item", strip(style.layout("Treeview.Item")))
-        except tk.TclError:
-            pass
-        style.configure("Labels.Treeview", rowheight=30)
-
-    def _menu(self):
-        menubar = tk.Menu(self.root)
-        m = tk.Menu(menubar, tearoff=0)
-        m.add_command(label="Şablon Eşleştirme...", command=self.open_template)
-        m.add_command(label="Kalibrasyon...", command=lambda: self._wait(CalibrationDialog(self.root, self.st).win))
-        m.add_command(label="Genel Ayarlar...", command=lambda: self._wait(GeneralDialog(self.root, self.st).win))
-        m.add_separator()
-        m.add_command(label="Güncellemeleri Denetle", command=lambda: self.check_update(silent=False))
-        m.add_command(label="Hakkında", command=lambda: messagebox.showinfo(
-            APP_NAME, f"{APP_NAME} {__version__}\nAyar klasörü: {user_dir()}"))
-        menubar.add_cascade(label="Ayarlar", menu=m)
-        self.root.config(menu=menubar)
-
-    def _wait(self, win):
-        self.root.wait_window(win)
-
-    def open_template(self, auto=False):
-        self._wait(TemplateDialog(self.root, self.st, self.client, auto=auto).win)
-
-    def check_update(self, silent: bool):
-        if not updater.is_installed():
-            if not silent:
-                messagebox.showinfo(APP_NAME, "Güncelleme yalnızca kurulu sürümde kullanılabilir.")
-            return
-
-        def ok(rel):
-            if not updater.is_newer(rel["version"], __version__):
-                if not silent:
-                    messagebox.showinfo(APP_NAME, f"Güncel sürüm kullanılıyor ({__version__}).")
-                return
-            if messagebox.askyesno(APP_NAME, f"Yeni sürüm: {rel['version']} (kurulu: {__version__}).\n"
-                                             "Şimdi güncellensin mi?"):
-                self.status.config(text="Güncelleme indiriliyor...")
-                run_bg(self.root, lambda: updater.download(rel["asset_url"], rel["asset_name"]),
-                       self._install, lambda e: messagebox.showerror(APP_NAME, str(e)))
-
-        def err(e):
-            if not silent:
-                messagebox.showerror(APP_NAME, str(e))
-
-        run_bg(self.root, updater.latest_release, ok, err)
-
-    def _install(self, path):
-        updater.run_installer(path)
-        self.root.destroy()
+    def change_template(self):
+        self.st.set("template", "active", self.tpl_var.get())
+        self.st.save()
+        self.reload_templates()
 
     def busy(self, on: bool, msg: str = ""):
-        for b in (self.btn_fetch, self.btn_preview, self.btn_save, self.btn_print):
+        for b in (self.btn_fetch, self.btn_save, self.btn_print):
             b.state(["disabled"] if on else ["!disabled"])
-        self.root.config(cursor="watch" if on else "")
+        self.winfo_toplevel().config(cursor="watch" if on else "")
         if msg:
             self.status.config(text=msg)
 
@@ -532,78 +314,126 @@ class MainWindow(ttk.Frame):
         if not code:
             return
         self.busy(True, f"{code} getiriliyor...")
+        tpl = self.tpl
+
+        def work():
+            info, lines = load_order(self.client, self.st, code)
+            return info, lines, resolve(self.client, tpl, lines)
 
         def ok(res):
-            info, lines = res
+            info, lines, data = res
             self.busy(False)
             self.code = info.sale_name or code
-            self.lines = lines
+            self.lines, self.data = lines, data
             self.info.config(text="  |  ".join(p for p in (info.sale_name, info.partner) if p) or code)
             self.refresh()
+            if lines:
+                self.tree.selection_set("0")
+                self.tree.focus("0")
             self.update_status()
             if not lines:
                 self.status.config(text="Bu kayıtta etiketlenecek ürün bulunamadı.")
 
         def err(e):
-            self.busy(False, "Hata.")
+            self.busy(False, "")
             messagebox.showerror(APP_NAME, str(e))
 
-        run_bg(self.root, lambda: load_order(self.client, self.st, code), ok, err)
+        run_bg(self, work, ok, err)
+
+    def resolve_data(self):
+        if not self.lines:
+            self.data = []
+            return
+        tpl, lines = self.tpl, self.lines
+        self.busy(True)
+
+        def ok(data):
+            self.busy(False)
+            if tpl is self.tpl:
+                self.data = data
+                self.schedule_preview()
+            self.update_status()
+
+        def err(e):
+            self.busy(False)
+            self.data = [{} for _ in self.lines]
+            messagebox.showerror(APP_NAME, str(e))
+
+        run_bg(self, lambda: resolve(self.client, tpl, lines), ok, err)
+
+    def sample_for(self, tpl: LabelTemplate):
+        if not self.lines or self.client is None:
+            return None
+        idx = self.current_index()
+        return resolve(self.client, tpl, [self.lines[idx]])[0]
+
+    def current_index(self) -> int:
+        sel = self.tree.selection()
+        if sel:
+            return int(sel[0])
+        return next((i for i, l in enumerate(self.lines) if l.selected), 0)
+
+    def schedule_preview(self):
+        if self._after:
+            self.after_cancel(self._after)
+        self._after = self.after(120, self.render_preview)
+
+    def render_preview(self):
+        self._after = None
+        if not self.tpl:
+            return
+        w = max(120, self.preview_box.winfo_width() - 24)
+        h = max(90, self.preview_box.winfo_height() - 24)
+        idx = self.current_index()
+        data = self.data[idx] if self.lines and idx < len(self.data) else {}
+        try:
+            pdf = renderer(self.st, self.tpl, {"use_template_size": "1"}).render_bytes(data)
+            img = pdf_to_image(pdf, w, h)
+        except Exception as e:
+            self.preview_lbl.config(image="", text=str(e), wraplength=w)
+            return
+        self.photo = ImageTk.PhotoImage(img)
+        self.preview_lbl.config(image=self.photo, text="")
 
     def update_status(self):
         sel = [l for l in self.lines if l.selected]
         self.status.config(text=f"{len(self.lines)} ürün, {len(sel)} seçili, "
-                                f"{sum(l.copies for l in sel)} etiket basılacak.")
+                                f"{sum(l.copies for l in sel)} etiket" if self.lines else "")
 
-    def _row_values(self, l):
+    def _values(self, l):
         return (l.picking_name, l.product_code, l.product_name, l.lot_name, f"{l.qty:g} {l.uom}".strip(), l.copies)
 
     def refresh(self):
         self.tree.delete(*self.tree.get_children())
         for i, l in enumerate(self.lines):
             self.tree.insert("", "end", iid=str(i), image=self.img_on if l.selected else self.img_off,
-                             values=self._row_values(l))
+                             values=self._values(l))
 
     def update_row(self, i: int):
         l = self.lines[i]
-        self.tree.item(str(i), image=self.img_on if l.selected else self.img_off, values=self._row_values(l))
+        self.tree.item(str(i), image=self.img_on if l.selected else self.img_off, values=self._values(l))
         self.update_status()
 
-    def set_all(self, flag: bool):
+    def toggle_all(self):
+        flag = not all(l.selected for l in self.lines)
         for l in self.lines:
             l.selected = flag
         self.refresh()
         self.update_status()
 
-    def toggle_all(self):
-        self.set_all(not all(l.selected for l in self.lines))
-
-    def copies_one(self):
-        for l in self.lines:
-            l.copies = 1
-        self.refresh()
-        self.update_status()
-
-    def copies_qty(self):
-        for l in self.lines:
-            l.copies = max(1, int(math.ceil(l.qty - 1e-9))) if l.qty > 0 else 1
-        self.refresh()
-        self.update_status()
-
-    def toggle_selected(self):
-        for iid in self.tree.selection():
+    def toggle_focused(self):
+        iid = self.tree.focus()
+        if iid:
             self.lines[int(iid)].selected = not self.lines[int(iid)].selected
             self.update_row(int(iid))
 
     def on_click(self, event):
-        if self.tree.identify_region(event.x, event.y) not in ("tree", "cell"):
-            return
-        if self.tree.identify_column(event.x) == "#0":
+        if self.tree.identify_region(event.x, event.y) in ("tree", "cell") and \
+                self.tree.identify_column(event.x) == "#0":
             iid = self.tree.identify_row(event.y)
             if iid:
                 self.lines[int(iid)].selected = not self.lines[int(iid)].selected
                 self.update_row(int(iid))
-                return "break"
 
     def on_double(self, event):
         col = self.tree.identify_column(event.x)
@@ -642,7 +472,7 @@ class MainWindow(ttk.Frame):
         if mode == "save":
             initial = self.st.get("label", "output_dir") or str(Path.home() / "Downloads")
             target = filedialog.asksaveasfilename(
-                parent=self.root, title="PDF kaydet", defaultextension=".pdf",
+                parent=self, title="PDF kaydet", defaultextension=".pdf",
                 initialdir=initial if Path(initial).exists() else str(Path.home()),
                 initialfile=f"{safe_name(self.code)}_etiket.pdf", filetypes=[("PDF", "*.pdf")])
             if not target:
@@ -653,6 +483,7 @@ class MainWindow(ttk.Frame):
         else:
             out = temp_path(self.code)
         self.busy(True, f"{total} etiket hazırlanıyor...")
+        data = self.data if len(self.data) == len(self.lines) else None
 
         def ok(res):
             pages, missing = res
@@ -660,25 +491,401 @@ class MainWindow(ttk.Frame):
             if missing and not messagebox.askyesno(
                     APP_NAME, "Şu ürünlerin Odoo'da görseli yok:\n\n" + "\n".join(missing[:15]) +
                     ("\n..." if len(missing) > 15 else "") + "\n\nDevam edilsin mi?"):
-                self.status.config(text="İptal edildi.")
+                self.update_status()
                 return
             try:
                 if mode == "print":
-                    how = print_pdf(out, self.st.get("print", "sumatra_path"), self.st.get("print", "printer"))
-                    self.status.config(text=f"{pages} etiket yazdırmaya gönderildi ({how}).")
-                elif mode == "save":
-                    self.status.config(text=f"{pages} etiket kaydedildi: {out}")
+                    print_pdf(out, self.st.get("print", "sumatra_path"), self.st.get("print", "printer"))
+                    self.status.config(text=f"{pages} etiket yazıcıya gönderildi.")
                 else:
-                    open_file(out)
-                    self.status.config(text=f"{pages} etiket önizleniyor.")
+                    self.status.config(text=f"{pages} etiket kaydedildi: {out}")
             except Exception as e:
                 messagebox.showerror(APP_NAME, f"{e}\n\nPDF: {out}")
 
         def err(e):
-            self.busy(False, "Hata.")
+            self.busy(False, "")
             messagebox.showerror(APP_NAME, str(e))
 
-        run_bg(self.root, lambda: build_pdf(self.client, self.st, self.lines, out), ok, err)
+        run_bg(self, lambda: build_pdf(self.client, self.st, self.tpl, self.lines, out, data), ok, err)
+
+
+class SettingsPage(ttk.Frame):
+    CAL = [("width_mm", "Kağıt genişliği (mm)"), ("height_mm", "Kağıt yüksekliği (mm)"),
+           ("offset_x_mm", "Yatay kaydırma (mm, + sağa)"), ("offset_y_mm", "Dikey kaydırma (mm, + aşağı)"),
+           ("scale_x_pct", "Yatay ölçek (%)"), ("scale_y_pct", "Dikey ölçek (%)")]
+    CAL_DEFAULTS = {"width_mm": 100, "height_mm": 70, "offset_x_mm": 0, "offset_y_mm": 0,
+                    "scale_x_pct": 100, "scale_y_pct": 100}
+
+    def __init__(self, master, app):
+        super().__init__(master, padding=(16, 12))
+        self.app, self.st = app, app.st
+        self.vars: dict[tuple[str, str], tk.Variable] = {}
+
+        head = ttk.Frame(self)
+        head.pack(fill="x")
+        ttk.Button(head, text="← Geri", command=self.back).pack(side="left")
+        ttk.Label(head, text="Ayarlar", font=(UI_FONT, 14, "bold")).pack(side="left", padx=12)
+        ttk.Button(head, text="Kaydet", style=style("Accent.TButton"), command=self.save).pack(side="right")
+        self.saved_lbl = ttk.Label(head, text="", foreground="#188038")
+        self.saved_lbl.pack(side="right", padx=10)
+
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, pady=(12, 0))
+        nb.add(self._templates_tab(nb), text="Şablonlar")
+        nb.add(self._calibration_tab(nb), text="Kağıt ve Kalibrasyon")
+        nb.add(self._print_tab(nb), text="Yazdırma")
+        nb.add(self._general_tab(nb), text="Genel")
+        self.initial = self.values()
+
+    def var(self, section, key, kind=tk.StringVar):
+        v = kind(value=(self.st.get(section, key) == "1") if kind is tk.BooleanVar else self.st.get(section, key))
+        self.vars[(section, key)] = v
+        return v
+
+    def values(self) -> dict:
+        return {k: str(int(v.get())) if isinstance(v, tk.BooleanVar) else v.get().strip()
+                for k, v in self.vars.items()}
+
+    def _form(self, parent):
+        frm = ttk.Frame(parent, padding=16)
+        frm.columnconfigure(1, weight=0)
+        return frm
+
+    def _row(self, frm, r, label, widget):
+        ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", pady=5, padx=(0, 16))
+        widget.grid(row=r, column=1, sticky="w", pady=5)
+
+    def _templates_tab(self, nb):
+        frm = ttk.Frame(nb, padding=16)
+        left = ttk.Frame(frm)
+        left.pack(side="left", fill="both", expand=True)
+        self.tlist = ttk.Treeview(left, columns=("size", "active"), show="tree headings", selectmode="browse",
+                                  style=_tree_style(self, "Templates.Treeview", 28))
+        self.tlist.heading("#0", text="Şablon")
+        self.tlist.heading("size", text="Boyut")
+        self.tlist.heading("active", text="")
+        self.tlist.column("#0", width=280)
+        self.tlist.column("size", width=110, anchor="center")
+        self.tlist.column("active", width=80, anchor="center")
+        self.tlist.pack(fill="both", expand=True)
+        self.tlist.bind("<Double-1>", lambda e: self.edit_template())
+        folder = ttk.Frame(left)
+        folder.pack(fill="x", pady=(10, 0))
+        ttk.Label(folder, text="Şablon klasörü").pack(side="left")
+        fv = self.var("template", "folder")
+        if not fv.get():
+            fv.set(str(self.st.template_dir()))
+        ttk.Entry(folder, textvariable=fv).pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Button(folder, text="Gözat", command=self.browse_folder).pack(side="left")
+
+        btns = ttk.Frame(frm, padding=(16, 0, 0, 0))
+        btns.pack(side="right", fill="y")
+        for text, cmd in [("Yeni", self.new_template), ("Düzenle", self.edit_template),
+                          ("Kopyala", self.copy_template), ("Sil", self.delete_template), (None, None),
+                          ("Etkin yap", self.activate_template), (None, None),
+                          ("İçe aktar", self.import_template), ("Dışa aktar", self.export_template),
+                          ("Odoo'dan al", self.odoo_template)]:
+            if text is None:
+                ttk.Separator(btns).pack(fill="x", pady=6)
+            else:
+                ttk.Button(btns, text=text, width=14, command=cmd).pack(fill="x", pady=3)
+        self.fill_templates()
+        return frm
+
+    def fill_templates(self, select: str | None = None):
+        ts = ensure_templates(self.st)
+        active = self.st.get("template", "active")
+        self.tlist.delete(*self.tlist.get_children())
+        for name in ts.names():
+            try:
+                t = ts.load(name)
+                size = f"{t.width_mm:g} x {t.height_mm:g} mm"
+            except Exception:
+                size = ""
+            self.tlist.insert("", "end", iid=name, text=name, values=(size, "Etkin" if name == active else ""))
+        target = select or active
+        if self.tlist.exists(target):
+            self.tlist.selection_set(target)
+            self.tlist.see(target)
+
+    def selected_template(self) -> str | None:
+        sel = self.tlist.selection()
+        return sel[0] if sel else None
+
+    def open_designer(self, tpl: LabelTemplate, is_new=False):
+        def saved(name):
+            self.fill_templates(name)
+            self.app.print_page.reload_templates()
+        d = Designer(self.winfo_toplevel(), store(self.st), tpl, client=self.app.client,
+                     sample=self.app.print_page.sample_for, on_saved=saved, is_new=is_new)
+        d.win.focus_set()
+
+    def new_template(self):
+        ts = store(self.st)
+        self.open_designer(LabelTemplate(ts.unique_name("Yeni Şablon"), 100, 70, []), is_new=True)
+
+    def edit_template(self):
+        name = self.selected_template()
+        if name:
+            self.open_designer(store(self.st).load(name))
+
+    def copy_template(self):
+        name = self.selected_template()
+        if not name:
+            return
+        ts = store(self.st)
+        tpl = ts.load(name).copy(ts.unique_name(f"{name} kopya"))
+        ts.save(tpl)
+        self.fill_templates(tpl.name)
+        self.app.print_page.reload_templates()
+
+    def delete_template(self):
+        name = self.selected_template()
+        if not name or not messagebox.askyesno(APP_NAME, f"'{name}' şablonu silinsin mi?", parent=self):
+            return
+        store(self.st).delete(name)
+        self.fill_templates()
+        self.app.print_page.reload_templates()
+
+    def activate_template(self):
+        name = self.selected_template()
+        if name:
+            self.st.set("template", "active", name)
+            self.st.save()
+            self.fill_templates(name)
+            self.app.print_page.reload_templates()
+
+    def import_template(self):
+        path = filedialog.askopenfilename(parent=self, filetypes=[("Şablon", "*.json")])
+        if not path:
+            return
+        try:
+            import json
+            ts = store(self.st)
+            tpl = LabelTemplate.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+            tpl.name = ts.unique_name(tpl.name)
+            ts.save(tpl)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Şablon okunamadı: {e}", parent=self)
+            return
+        self.fill_templates(tpl.name)
+        self.app.print_page.reload_templates()
+
+    def export_template(self):
+        name = self.selected_template()
+        if not name:
+            return
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".json", initialfile=f"{safe_name(name)}.json",
+                                            filetypes=[("Şablon", "*.json")])
+        if path:
+            store(self.st).export_file(name, Path(path))
+
+    def odoo_template(self):
+        self.winfo_toplevel().config(cursor="watch")
+
+        def done_list(rows):
+            self.winfo_toplevel().config(cursor="")
+            if not rows:
+                messagebox.showinfo(APP_NAME, "Odoo'da etiket şablonu bulunamadı.", parent=self)
+                return
+            tid = rows[0]["id"] if len(rows) == 1 else self.choose_odoo(rows)
+            if tid is None:
+                return
+            self.winfo_toplevel().config(cursor="watch")
+            run_bg(self, lambda: import_from_odoo(self.app.client, self.st, tid), done_import, fail)
+
+        def done_import(name):
+            self.winfo_toplevel().config(cursor="")
+            self.fill_templates(name)
+            self.app.print_page.reload_templates()
+
+        def fail(e):
+            self.winfo_toplevel().config(cursor="")
+            messagebox.showerror(APP_NAME, str(e), parent=self)
+
+        run_bg(self, lambda: list_templates(self.app.client), done_list, fail)
+
+    def choose_odoo(self, rows):
+        win = tk.Toplevel(self)
+        win.title("Odoo şablonu")
+        win.transient(self.winfo_toplevel())
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill="both", expand=True)
+        var = tk.StringVar(value=rows[0]["name"])
+        ttk.Combobox(frm, textvariable=var, values=[r["name"] for r in rows], state="readonly", width=40).pack()
+        result = {}
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="Al", style=style("Accent.TButton"),
+                   command=lambda: (result.update(id=next(r["id"] for r in rows if r["name"] == var.get())),
+                                    win.destroy())).pack(side="right")
+        ttk.Button(btns, text="İptal", command=win.destroy).pack(side="right", padx=6)
+        win.grab_set()
+        self.wait_window(win)
+        return result.get("id")
+
+    def browse_folder(self):
+        path = filedialog.askdirectory(parent=self)
+        if path:
+            self.vars[("template", "folder")].set(path)
+
+    def _calibration_tab(self, nb):
+        frm = self._form(nb)
+        use = self.var("calibration", "use_template_size", tk.BooleanVar)
+        ttk.Checkbutton(frm, text="Kağıt boyutu şablon boyutuyla aynı", variable=use,
+                        command=self._toggle_size).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.size_widgets = []
+        for i, (key, label) in enumerate(self.CAL, start=1):
+            v = self.var("calibration", key)
+            sb = ttk.Spinbox(frm, textvariable=v, from_=-50, to=500, increment=0.5, width=10)
+            self._row(frm, i, label, sb)
+            if key in ("width_mm", "height_mm"):
+                self.size_widgets.append(sb)
+        row = ttk.Frame(frm)
+        row.grid(row=len(self.CAL) + 1, column=0, columnspan=2, sticky="w", pady=(14, 0))
+        ttk.Button(row, text="Test Önizle", command=lambda: self.test(False)).pack(side="left")
+        ttk.Button(row, text="Test Yazdır", command=lambda: self.test(True)).pack(side="left", padx=6)
+        ttk.Button(row, text="Varsayılan", command=self.reset_cal).pack(side="left")
+        self._toggle_size()
+        return frm
+
+    def _toggle_size(self):
+        on = self.vars[("calibration", "use_template_size")].get()
+        for w in self.size_widgets:
+            w.state(["disabled"] if on else ["!disabled"])
+
+    def reset_cal(self):
+        for k, v in self.CAL_DEFAULTS.items():
+            self.vars[("calibration", k)].set(str(v))
+        self.vars[("calibration", "use_template_size")].set(True)
+        self._toggle_size()
+
+    def cal_values(self) -> dict:
+        out = {"use_template_size": "1" if self.vars[("calibration", "use_template_size")].get() else "0"}
+        for key, _ in self.CAL:
+            out[key] = _num(self.vars[("calibration", key)].get(), self.CAL_DEFAULTS[key])
+        return out
+
+    def test(self, send: bool):
+        out = temp_path("kalibrasyon")
+        try:
+            renderer(self.st, active_template(self.st), self.cal_values()).render_test(out)
+            if send:
+                print_pdf(out, self.vars[("print", "sumatra_path")].get(), self.vars[("print", "printer")].get())
+            else:
+                open_file(out)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e), parent=self)
+
+    def _print_tab(self, nb):
+        frm = self._form(nb)
+        self._row(frm, 0, "Yazıcı (boş: varsayılan)", ttk.Entry(frm, textvariable=self.var("print", "printer"),
+                                                                  width=36))
+        row = ttk.Frame(frm)
+        ttk.Entry(row, textvariable=self.var("print", "sumatra_path"), width=36).pack(side="left")
+        ttk.Button(row, text="Gözat", command=self.browse_sumatra).pack(side="left", padx=(6, 0))
+        self._row(frm, 1, "SumatraPDF", row)
+        self._row(frm, 2, "Tarih biçimi", ttk.Combobox(frm, textvariable=self.var("label", "date_format"),
+                                                       values=["%d-%m-%Y", "%d.%m.%Y", "%Y-%m-%d"], width=14))
+        return frm
+
+    def browse_sumatra(self):
+        path = filedialog.askopenfilename(parent=self, filetypes=[("SumatraPDF", "*.exe")])
+        if path:
+            self.vars[("print", "sumatra_path")].set(path)
+
+    def _general_tab(self, nb):
+        frm = self._form(nb)
+        self._row(frm, 0, "Transfer türleri", ttk.Combobox(frm, textvariable=self.var("source", "picking_types"),
+                                                          values=["outgoing", "all", "outgoing,internal"], width=20))
+        self._row(frm, 1, "Varsayılan etiket adedi", ttk.Combobox(
+            frm, textvariable=self.var("source", "default_copies"), values=["quantity", "1"], width=20))
+        ttk.Button(frm, text="Güncellemeleri denetle", command=lambda: self.app.check_update(False)).grid(
+            row=2, column=0, sticky="w", pady=(14, 0))
+        ttk.Label(frm, text=f"{APP_NAME} {__version__}  |  {self.app.client.username} @ {self.app.client.db}",
+                  foreground="#5f6368").grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 0))
+        return frm
+
+    def save(self):
+        for (section, key), _ in self.vars.items():
+            self.st.set(section, key, self.values()[(section, key)])
+        for key, value in self.cal_values().items():
+            self.st.set("calibration", key, value if key == "use_template_size" else f"{value:g}")
+        if self.st.get("template", "folder") == str(user_dir() / "templates"):
+            self.st.set("template", "folder", "")
+        self.st.save()
+        self.initial = self.values()
+        self.saved_lbl.config(text="Kaydedildi")
+        self.after(2500, lambda: self.saved_lbl.config(text=""))
+        self.fill_templates()
+        self.app.print_page.reload_templates()
+
+    def back(self):
+        if self.values() != self.initial:
+            ans = messagebox.askyesnocancel(APP_NAME, "Değişiklikler kaydedilsin mi?", parent=self)
+            if ans is None:
+                return
+            if ans:
+                self.save()
+        self.app.show_print()
+
+
+class App:
+    def __init__(self, root, st: Settings, client, check_updates: bool = True):
+        self.root, self.st, self.client = root, st, client
+        self.print_page = PrintPage(root, self)
+        self.settings_page = None
+        self.print_page.pack(fill="both", expand=True)
+        if check_updates:
+            root.after(1500, lambda: self.check_update(True))
+
+    def show_settings(self):
+        self.print_page.pack_forget()
+        self.settings_page = SettingsPage(self.root, self)
+        self.settings_page.pack(fill="both", expand=True)
+
+    def show_print(self):
+        if self.settings_page:
+            self.settings_page.destroy()
+            self.settings_page = None
+        self.print_page.pack(fill="both", expand=True)
+        self.print_page.reload_templates()
+
+    def check_update(self, silent: bool):
+        if not updater.is_installed():
+            if not silent:
+                messagebox.showinfo(APP_NAME, "Güncelleme yalnızca kurulu sürümde kullanılabilir.")
+            return
+
+        def ok(rel):
+            if not updater.is_newer(rel["version"], __version__):
+                if not silent:
+                    messagebox.showinfo(APP_NAME, f"Güncel sürüm kullanılıyor ({__version__}).")
+                return
+            if messagebox.askyesno(APP_NAME, f"Yeni sürüm: {rel['version']} (kurulu: {__version__}).\n"
+                                             "Şimdi güncellensin mi?"):
+                run_bg(self.root, lambda: updater.download(rel["asset_url"], rel["asset_name"]),
+                       self._install, lambda e: messagebox.showerror(APP_NAME, str(e)))
+
+        def err(e):
+            if not silent:
+                messagebox.showerror(APP_NAME, str(e))
+
+        run_bg(self.root, updater.latest_release, ok, err)
+
+    def _install(self, path):
+        updater.run_installer(path)
+        self.root.destroy()
+
+
+def _root():
+    _dpi_aware()
+    root = tk.Tk()
+    root.title(f"{APP_NAME} {__version__}")
+    root.geometry("1180x660")
+    root.minsize(900, 500)
+    apply_style(root)
+    return root
 
 
 def main(st: Settings | None = None):
@@ -691,51 +898,72 @@ def main(st: Settings | None = None):
         root.destroy()
         return
     root.deiconify()
-    win = MainWindow(root, st, dlg.client)
-    if st.get("template", "scanned") != "1":
-        root.after(200, lambda: win.open_template(auto=True))
+    app = App(root, st, dlg.client)
+    if st.get("template", "initialized") != "1":
+        run_bg(root, lambda: first_run(dlg.client, st),
+               lambda name: app.print_page.reload_templates(), lambda e: None)
     root.mainloop()
 
 
-def _root():
-    _dpi_aware()
-    root = tk.Tk()
-    root.title(f"{APP_NAME} {__version__}")
-    root.geometry("1040x600")
-    root.minsize(800, 440)
-    apply_style(root)
-    return root
+UI_SAMPLE = {
+    "product.default_code": "P-0001", "product.name": "Çelik gövde ışıklı pano 50L",
+    "picking.name": "WH/OUT/00001", "picking.group_id": "S00001", "sale.client_order_ref": "PO-ĞÜŞİÖÇ",
+    "product.barcode": "P-0001", "lot.name": "LOT-0001",
+}
 
 
 def ui_check(out: str) -> None:
+    from datetime import date
     root = _root()
     theme = apply_style(root)
     Path(out).with_suffix(".txt").write_text(f"{theme}\n{UI_FONT}\n", encoding="utf-8")
-    st = Settings(path=Path(tempfile.gettempdir()) / "olp_uicheck.ini")
-    win = MainWindow(root, st, SimpleNamespace(username="demo", db="demo"), check_updates=False)
-    win.code_var.set("S00001")
-    win.info.config(text="S00001  |  Örnek Müşteri Şirketi")
-    win.lines = [
-        LabelLine(1, "P-0001", "Çelik gövde ışıklı pano 50L", 2, "Adet", 1, "WH/OUT/00001", None, "", 1, 2),
-        LabelLine(2, "P-0002", "Güneşlik bağlantı sacı", 3, "Adet", 1, "WH/OUT/00001", 3, "LOT-ĞÜŞİÖÇ", 1, 1, False),
+    tmp = Path(tempfile.mkdtemp())
+    st = Settings(path=tmp / "settings.ini", base=tmp / "none.ini")
+    st.set("template", "folder", str(tmp / "templates"))
+    client = SimpleNamespace(username="demo", db="demo")
+    app = App(root, st, client, check_updates=False)
+    page = app.print_page
+    page.code_var.set("S00001")
+    page.info.config(text="S00001  |  Örnek Müşteri Şirketi")
+    page.lines = [
+        LabelLine(1, "P-0001", "Çelik gövde ışıklı pano 50L", 2, "Adet", 1, "WH/OUT/00001", 3, "LOT-0001", 1, 2),
+        LabelLine(2, "P-0002", "Güneşlik bağlantı sacı", 3, "Adet", 1, "WH/OUT/00001", None, "", 1, 1, False),
     ]
-    win.refresh()
-    win.update_status()
+    data = {}
+    for el in page.tpl.elements:
+        paths = split_paths(el.get("field", ""))
+        if paths:
+            data[el["id"]] = date.today() if paths[0] == "today" else UI_SAMPLE.get(paths[0], "")
+    page.data = [data, data]
+    page.refresh()
+    page.tree.selection_set("0")
+    page.update_status()
 
-    def shot():
-        dlg = CalibrationDialog(root, st)
-        dlg.win.geometry(f"+{root.winfo_rootx() + 520}+{root.winfo_rooty() + 120}")
-        root.update()
-        root.after(1200, lambda: grab(dlg))
+    def grab(name, widget):
+        from PIL import ImageGrab
+        widget.update()
+        x, y = widget.winfo_rootx(), widget.winfo_rooty()
+        ImageGrab.grab(bbox=(x, y, x + widget.winfo_width(), y + widget.winfo_height())).save(name)
 
-    def grab(dlg):
+    def step2():
         try:
-            from PIL import ImageGrab
-            x, y = root.winfo_rootx(), root.winfo_rooty()
-            ImageGrab.grab(bbox=(x - 10, y - 40, x + root.winfo_width() + 10, y + root.winfo_height() + 10)).save(out)
+            page.render_preview()
+            status = "preview=ok" if page.photo else f"preview=fail {page.preview_lbl.cget('text')}"
+            with open(Path(out).with_suffix(".txt"), "a", encoding="utf-8") as f:
+                f.write(status + "\n")
+            grab(out, root)
+            d = Designer(root, store(st), page.tpl, client=None)
+            d.select(d.tpl.elements[10]["id"])
+            root.after(1500, lambda: step3(d))
+        except Exception:
+            root.destroy()
+            raise
+
+    def step3(d):
+        try:
+            grab(str(Path(out).with_name(Path(out).stem + "_tasarim.png")), d.win)
         finally:
-            dlg.win.destroy()
             root.destroy()
 
-    root.after(1500, shot)
+    root.after(2000, step2)
     root.mainloop()

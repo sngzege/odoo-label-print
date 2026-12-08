@@ -1,13 +1,14 @@
 import re
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
-from .discover import ScanResult
+from .discover import list_templates, scan_template
 from .odoo import OdooClient
 from .orders import FieldResolver, LabelLine, collect_lines, find_order
-from .render import LabelRenderer
+from .render import TemplateRenderer
 from .settings import Settings
+from .template import SPECIAL_FIELDS, LabelTemplate, TemplateStore, default_template, template_from_scan
 
 
 def picking_types(st: Settings) -> list[str]:
@@ -23,14 +24,60 @@ def load_order(client: OdooClient, st: Settings, code: str):
     return info, lines
 
 
-def renderer(st: Settings, calibration: dict | None = None) -> LabelRenderer:
-    return LabelRenderer(
-        title=st.get("label", "title"),
-        date_format=st.get("label", "date_format") or "%d-%m-%Y",
-        logo_right=st.asset("logo_right"),
-        logo_left=st.asset("logo_left"),
-        calibration=calibration or st.calibration(),
-    )
+def store(st: Settings) -> TemplateStore:
+    return TemplateStore(st.template_dir())
+
+
+def ensure_templates(st: Settings) -> TemplateStore:
+    ts = store(st)
+    if not ts.names():
+        ts.save(default_template())
+    if st.get("template", "active") not in ts.names():
+        st.set("template", "active", ts.names()[0])
+        st.save()
+    return ts
+
+
+def active_template(st: Settings) -> LabelTemplate:
+    ts = ensure_templates(st)
+    return ts.load(st.get("template", "active"))
+
+
+def _special(path: str, line: LabelLine):
+    if path == "today":
+        return date.today()
+    if path == "line.qty":
+        return f"{line.qty:g}"
+    if path == "line.uom":
+        return line.uom
+    return ""
+
+
+def resolve(client: OdooClient, tpl: LabelTemplate, lines: list[LabelLine]) -> list[dict]:
+    paths = tpl.field_paths()
+    odoo_paths = {k: [p for p in v if p not in SPECIAL_FIELDS] for k, v in paths.items()}
+    odoo_paths = {k: v for k, v in odoo_paths.items() if v}
+    data = FieldResolver(client).resolve(lines, odoo_paths) if odoo_paths and lines else [{} for _ in lines]
+    for line, d in zip(lines, data):
+        for key, alternatives in paths.items():
+            if d.get(key):
+                continue
+            for p in alternatives:
+                if p in SPECIAL_FIELDS and _special(p, line):
+                    d[key] = _special(p, line)
+                    break
+    return data
+
+
+def missing_images(tpl: LabelTemplate, lines: list[LabelLine], data: list[dict]) -> list[str]:
+    ids = [el["id"] for el in tpl.elements if el["type"] == "image" and el.get("field") and not el.get("data")]
+    if not ids:
+        return []
+    return sorted({l.product_code or l.product_name for l, d in zip(lines, data) if not any(d.get(i) for i in ids)})
+
+
+def renderer(st: Settings, tpl: LabelTemplate, calibration: dict | None = None) -> TemplateRenderer:
+    return TemplateRenderer(tpl, calibration or st.calibration(), st.get("label", "date_format") or "%d-%m-%Y")
 
 
 def safe_name(code: str) -> str:
@@ -43,20 +90,36 @@ def temp_path(code: str) -> Path:
     return folder / f"{safe_name(code)}_{datetime.now():%Y%m%d_%H%M%S}.pdf"
 
 
-def build_pdf(client: OdooClient, st: Settings, lines: list[LabelLine], out: Path):
-    chosen = [l for l in lines if l.selected and l.copies > 0]
-    if not chosen:
+def build_pdf(client, st: Settings, tpl: LabelTemplate, lines: list[LabelLine], out, data=None):
+    data = data if data is not None else resolve(client, tpl, lines)
+    pairs = [(l, d) for l, d in zip(lines, data) if l.selected and l.copies > 0]
+    if not pairs:
         return 0, []
-    data = FieldResolver(client).resolve(chosen, st.field_paths())
-    missing = sorted({l.product_code or l.product_name for l, d in zip(chosen, data) if not d.get("image")})
-    pages = renderer(st).render([(d, l.copies) for l, d in zip(chosen, data)], out)
-    return pages, missing
+    pages = renderer(st, tpl).render([(d, l.copies) for l, d in pairs], out)
+    return pages, missing_images(tpl, [l for l, _ in pairs], [d for _, d in pairs])
 
 
-def apply_scan(st: Settings, scan: ScanResult) -> None:
-    for key, path in scan.fields.items():
-        st.set("fields", key, path)
-    st.set("label", "logo_right", f"assets/{scan.logos[0]}" if scan.logos else "")
-    st.set("label", "logo_left", f"assets/{scan.logos[1]}" if len(scan.logos) > 1 else "")
-    st.set("template", "name", scan.template_name)
-    st.set("template", "scanned", "1")
+def import_from_odoo(client: OdooClient, st: Settings, template_id: int) -> str:
+    scan = scan_template(client, template_id)
+    ts = store(st)
+    tpl = template_from_scan(scan, ts.unique_name(scan.template_name))
+    ts.save(tpl)
+    return tpl.name
+
+
+def first_run(client: OdooClient, st: Settings) -> str:
+    ensure_templates(st)
+    if st.get("template", "initialized") == "1":
+        return ""
+    st.set("template", "initialized", "1")
+    st.save()
+    try:
+        templates = list_templates(client)
+        if len(templates) != 1:
+            return ""
+        name = import_from_odoo(client, st, templates[0]["id"])
+    except Exception:
+        return ""
+    st.set("template", "active", name)
+    st.save()
+    return name

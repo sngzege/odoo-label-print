@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths-ignore: ["**.md"]
   pull_request:
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
           exit 0
 
       - name: PyInstaller
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode --collect-data sv_ttk run.py
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode --collect-data sv_ttk --collect-all pypdfium2 --collect-all pypdfium2_raw run.py
 
       - name: Paket kontrolü
         shell: pwsh
@@ -55,18 +55,20 @@ jobs:
           if (-not $u.WaitForExit(90000)) { $u.Kill(); Write-Error "Arayüz zaman aşımı"; exit 1 }
           if (Test-Path $log) { Get-Content $log }
           if (-not (Test-Path ($shot -replace '\.png$', '.txt'))) { Write-Error "Arayüz açılmadı"; exit 1 }
-          Get-Content ($shot -replace '\.png$', '.txt')
+          $info = Get-Content ($shot -replace '\.png$', '.txt')
+          $info
+          if (-not ($info -contains "preview=ok")) { Write-Error "Önizleme çalışmadı"; exit 1 }
 
       - name: Arayüz görüntüsü
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: arayuz
-          path: arayuz.png
+          path: arayuz*.png
           if-no-files-found: ignore
 
       - name: Kurulum dosyası
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,7 +84,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Kurulum testi
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $setup = "dist\OdooLabelPrint_Setup_${{ steps.ver.outputs.version }}.exe"
@@ -107,7 +109,7 @@ jobs:
           Write-Host "Kurulum, çalıştırma ve kaldırma başarılı"
 
       - name: Release
-        if: github.event_name != 'pull_request' && steps.ver.outputs.exists == 'false'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.ver.outputs.exists == 'false'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

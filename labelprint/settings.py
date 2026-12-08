@@ -1,6 +1,5 @@
 import configparser
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -20,46 +19,13 @@ def user_dir() -> Path:
     return path
 
 
-FIELD_KEYS = [
-    "reference", "customer_ref", "description", "transfer_ref",
-    "po", "order_ref", "barcode", "lot", "image",
-]
-
-FIELD_LABELS = {
-    "reference": "Reference",
-    "customer_ref": "Customer Ref",
-    "description": "Description",
-    "transfer_ref": "Transfer Ref",
-    "po": "PO",
-    "order_ref": "Order Ref",
-    "barcode": "Barkod",
-    "lot": "Lot/Seri",
-    "image": "Ürün görseli",
-}
-
 DEFAULTS = {
     "odoo": {"url": "", "db": "", "user": "", "timeout": "60"},
-    "template": {"name": "", "scanned": "0"},
+    "template": {"active": "", "folder": "", "initialized": "0"},
     "source": {"picking_types": "outgoing", "default_copies": "quantity"},
-    "fields": {
-        "reference": "product.default_code",
-        "customer_ref": "",
-        "description": "product.name",
-        "transfer_ref": "picking.name",
-        "po": "picking.group_id",
-        "order_ref": "sale.client_order_ref",
-        "barcode": "product.barcode, product.default_code",
-        "lot": "lot.name",
-        "image": "product.image_256, product.image_1920",
-    },
-    "label": {
-        "title": "Product Label",
-        "date_format": "%d-%m-%Y",
-        "logo_right": "",
-        "logo_left": "",
-        "output_dir": "",
-    },
+    "label": {"date_format": "%d-%m-%Y", "output_dir": ""},
     "calibration": {
+        "use_template_size": "1",
         "width_mm": "100",
         "height_mm": "70",
         "offset_x_mm": "0",
@@ -107,18 +73,13 @@ class Settings:
         with open(self.path, "w", encoding="utf-8") as f:
             self.cp.write(f)
 
-    def field_paths(self) -> dict[str, list[str]]:
-        return {k: [p.strip() for p in re.split(r"[,|]", self.get("fields", k)) if p.strip()] for k in FIELD_KEYS}
-
-    def asset(self, key: str) -> Path | None:
-        raw = self.get("label", key)
-        if not raw:
-            return None
-        p = Path(raw)
-        return p if p.is_absolute() else user_dir() / p
+    def template_dir(self) -> Path:
+        raw = self.get("template", "folder")
+        return Path(raw) if raw else user_dir() / "templates"
 
     def calibration(self) -> dict:
         return {
+            "use_template_size": self.get("calibration", "use_template_size") or "1",
             "width_mm": self.getfloat("calibration", "width_mm", 100.0) or 100.0,
             "height_mm": self.getfloat("calibration", "height_mm", 70.0) or 70.0,
             "offset_x_mm": self.getfloat("calibration", "offset_x_mm", 0.0),
