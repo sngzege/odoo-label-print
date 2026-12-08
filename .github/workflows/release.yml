@@ -39,13 +39,16 @@ jobs:
           exit 0
 
       - name: PyInstaller
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase run.py
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode run.py
 
       - name: Paket kontrolü
         shell: pwsh
         run: |
           $out = Join-Path $pwd "smoke.pdf"
-          Start-Process -FilePath "dist\OdooLabelPrint\OdooLabelPrint.exe" -ArgumentList "demo","--out","`"$out`"" -Wait
+          $p = Start-Process -FilePath "dist\OdooLabelPrint\OdooLabelPrint.exe" -ArgumentList "demo","--out",$out -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); Write-Error "Paket zaman aşımı"; exit 1 }
+          $log = Join-Path $env:APPDATA "OdooLabelPrint\error.log"
+          if (Test-Path $log) { Get-Content $log }
           if (-not (Test-Path $out)) { Write-Error "Paket çalışmadı"; exit 1 }
 
       - name: Inno Setup
