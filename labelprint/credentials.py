@@ -1,9 +1,8 @@
-"""Şifreyi Windows Kimlik Bilgileri Yöneticisi'nde (keyring) saklar."""
 from . import APP_ID
 
 try:
     import keyring
-except Exception:  # noqa: BLE001
+except Exception:
     keyring = None
 
 
@@ -20,7 +19,7 @@ def load(url: str, user: str) -> str:
         return ""
     try:
         return keyring.get_password(APP_ID, _key(url, user)) or ""
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""
 
 
@@ -28,7 +27,7 @@ def save(url: str, user: str, password: str) -> None:
     if keyring:
         try:
             keyring.set_password(APP_ID, _key(url, user), password)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -36,5 +35,5 @@ def delete(url: str, user: str) -> None:
     if keyring:
         try:
             keyring.delete_password(APP_ID, _key(url, user))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass

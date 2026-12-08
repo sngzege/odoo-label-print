@@ -1,7 +1,3 @@
-; Inno Setup 6
-; Derleme: iscc /DAppVersion=1.0.0 installer\OdooLabelPrint.iss
-; Girdi: dist\OdooLabelPrint\ (PyInstaller --onedir)
-
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif

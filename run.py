@@ -16,7 +16,7 @@ if __name__ == "__main__":
         code = main()
     except SystemExit:
         raise
-    except Exception:  # noqa: BLE001
+    except Exception:
         path = _log_crash()
         if sys.stderr:
             traceback.print_exc()
@@ -24,7 +24,7 @@ if __name__ == "__main__":
             import tkinter.messagebox as mb
             if len(sys.argv) == 1:
                 mb.showerror("Odoo Label Print", f"Beklenmeyen hata. Ayrıntılar: {path}")
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         code = 1
     sys.exit(code)

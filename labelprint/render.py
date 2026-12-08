@@ -37,7 +37,6 @@ def fonts() -> tuple[str, str]:
     return _FONTS
 
 
-# Layout in mm, origin top-left, designed for a 100 x 70 mm label.
 LAYOUT_W = 100.0
 LAYOUT_H = 70.0
 PAD_X = 1.0
@@ -97,7 +96,6 @@ class LabelRenderer:
         self.logo_right = _load_file_image(logo_right)
         self.logo_left = _load_file_image(logo_left)
 
-    # helpers ---------------------------------------------------------------
     def _y(self, top_mm: float) -> float:
         return (self.h - top_mm) * mm
 
@@ -179,13 +177,11 @@ class LabelRenderer:
         except Exception:
             return False
 
-    # label -----------------------------------------------------------------
     def draw_label(self, c, d: dict):
         x0 = PAD_X
         cw = self.w - 2 * PAD_X
         c.setLineWidth(LINE_W * mm)
 
-        # Header
         top = TOP
         self._text(c, self.title, x0 + 1.5, top, HEADER_H, self.bold, 9, 40)
         logo_w, ce_w, logo_h = 26.0, 9.0, 5.5
@@ -194,7 +190,6 @@ class LabelRenderer:
         ce_x = right_x - 3 - ce_w
         self._image(c, self.logo_left, ce_x, top + (HEADER_H - logo_h) / 2, ce_w, logo_h, "right")
 
-        # Image + info table
         top += HEADER_H
         img_w = cw * IMG_W_RATIO
         tx = x0 + img_w
@@ -218,7 +213,6 @@ class LabelRenderer:
                 self._text(c, d.get(key, ""), vx, y, h, self.regular, 7.5 if big else 6.5, vw)
             y += h
 
-        # PO / Order Ref row
         self._hline(c, tx, tx + tw, y)
         self._rect(c, x0, y, img_w, PO_ROW_H)
         self._text(c, "PO:", x0 + 1.2, y, PO_ROW_H, self.bold, 7, 7)
@@ -227,7 +221,6 @@ class LabelRenderer:
         self._text(c, d.get("order_ref", ""), vx, y, PO_ROW_H, self.regular, 6.5, vw)
         y += PO_ROW_H
 
-        # Barcode band
         bc_x, bc_w, bars_h = x0 + 2, 45.0, 10.0
         barcode = d.get("barcode", "")
         if barcode:
@@ -270,7 +263,6 @@ class LabelRenderer:
         return pages
 
     def render_test(self, out_path: str | Path) -> int:
-        """Kalibrasyon etiketi: kenar çerçevesi, merkez işareti ve 5 mm cetvel."""
         c = self._canvas(out_path, "Kalibrasyon")
         self._begin_page(c)
         c.setLineWidth(0.2 * mm)

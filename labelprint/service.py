@@ -44,7 +44,6 @@ def temp_path(code: str) -> Path:
 
 
 def build_pdf(client: OdooClient, st: Settings, lines: list[LabelLine], out: Path):
-    """Seçili satırlar için PDF üretir. Dönüş: (sayfa sayısı, görseli olmayan ürünler)."""
     chosen = [l for l in lines if l.selected and l.copies > 0]
     if not chosen:
         return 0, []
@@ -55,7 +54,6 @@ def build_pdf(client: OdooClient, st: Settings, lines: list[LabelLine], out: Pat
 
 
 def apply_scan(st: Settings, scan: ScanResult) -> None:
-    """Şablon taramasının sonucunu ayarlara yazar."""
     for key, path in scan.fields.items():
         st.set("fields", key, path)
     st.set("label", "logo_right", f"assets/{scan.logos[0]}" if scan.logos else "")

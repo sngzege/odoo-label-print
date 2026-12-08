@@ -1,4 +1,3 @@
-"""Uygulama ayarları. Öncelik: varsayılanlar < uygulama klasöründeki config.ini < kullanıcı ayarları."""
 import configparser
 import os
 import sys

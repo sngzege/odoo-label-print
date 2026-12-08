@@ -13,13 +13,12 @@ from .settings import FIELD_KEYS, FIELD_LABELS, Settings, user_dir
 
 
 def run_bg(widget, fn, on_ok, on_err):
-    """fn'i arka planda çalıştırır; sonucu ana iş parçacığında geri çağırır."""
     box = {}
 
     def worker():
         try:
             box["ok"] = fn()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             box["err"] = e
 
     th = threading.Thread(target=worker, daemon=True)
@@ -135,8 +134,6 @@ class LoginDialog:
 
 
 class TemplateDialog:
-    """Odoo etiket şablonunu tarar ve alan eşleştirmesini düzenletir."""
-
     def __init__(self, master, st: Settings, client: OdooClient, auto: bool = False):
         self.st, self.client = st, client
         self.saved = False
@@ -295,7 +292,7 @@ class CalibrationDialog:
                 print_pdf(out, self.st.get("print", "sumatra_path"), self.st.get("print", "printer"))
             else:
                 open_file(out)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             messagebox.showerror(APP_NAME, str(e), parent=self.win)
 
     def save(self):
@@ -437,7 +434,6 @@ class MainWindow(ttk.Frame):
     def open_template(self, auto=False):
         self._wait(TemplateDialog(self.root, self.st, self.client, auto=auto).win)
 
-    # update ----------------------------------------------------------------
     def check_update(self, silent: bool):
         if not updater.is_installed():
             if not silent:
@@ -465,7 +461,6 @@ class MainWindow(ttk.Frame):
         updater.run_installer(path)
         self.root.destroy()
 
-    # data ------------------------------------------------------------------
     def busy(self, on: bool, msg: str = ""):
         for b in (self.btn_fetch, self.btn_preview, self.btn_save, self.btn_print):
             b.state(["disabled"] if on else ["!disabled"])
@@ -578,7 +573,6 @@ class MainWindow(ttk.Frame):
         ent.bind("<FocusOut>", commit)
         ent.bind("<Escape>", lambda e: ent.destroy())
 
-    # output ----------------------------------------------------------------
     def make(self, mode: str):
         if not self.lines:
             return
@@ -618,7 +612,7 @@ class MainWindow(ttk.Frame):
                 else:
                     open_file(out)
                     self.status.config(text=f"{pages} etiket önizleniyor.")
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 messagebox.showerror(APP_NAME, f"{e}\n\nPDF: {out}")
 
         def err(e):

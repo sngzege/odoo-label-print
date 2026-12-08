@@ -160,8 +160,6 @@ def _fmt(value, ftype: str) -> str:
 
 
 class FieldResolver:
-    """Resolves dotted paths such as 'picking.sale_id.client_order_ref' in batches."""
-
     def __init__(self, client: OdooClient, lot_model: str | None = None):
         self.client = client
         self.roots = dict(ROOT_MODELS)

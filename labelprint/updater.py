@@ -1,4 +1,3 @@
-"""GitHub Releases üzerinden sürüm kontrolü ve kurulum dosyasıyla güncelleme."""
 import json
 import os
 import re
@@ -19,7 +18,6 @@ class UpdateError(Exception):
 
 
 def parse_version(v):
-    """'v0.2.10' -> (0, 2, 10). Sayı olmayan ekler yok sayılır."""
     nums = re.findall(r"\d+", (v or "").split("-")[0])
     return tuple(int(n) for n in nums[:3]) + (0,) * (3 - len(nums[:3]))
 
@@ -29,7 +27,6 @@ def is_newer(remote, local):
 
 
 def is_installed():
-    """Kurulu (PyInstaller) sürüm mü; kaynak koddan çalışırken güncelleme yapılmaz."""
     return bool(getattr(sys, "frozen", False))
 
 
@@ -47,7 +44,6 @@ def _get(url, timeout):
 
 
 def latest_release(repo=REPO, timeout=15):
-    """-> {'version', 'tag', 'name', 'notes', 'asset_url', 'asset_name', 'size'}"""
     data = _get(f"https://api.github.com/repos/{repo}/releases/latest", timeout)
     asset = next((a for a in data.get("assets", []) if ASSET_RE.match(a.get("name", ""))), None)
     if not asset:
@@ -87,7 +83,6 @@ def download(url, name, progress=None, should_stop=None, timeout=60):
 
 
 def run_installer(path):
-    """Kurulumu sessiz başlatır; kurulum programı kapatır, dosyaları yeniler, programı yeniden açar."""
     flags = 0
     if sys.platform.startswith("win"):
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP

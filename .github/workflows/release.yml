@@ -51,14 +51,46 @@ jobs:
           if (Test-Path $log) { Get-Content $log }
           if (-not (Test-Path $out)) { Write-Error "Paket çalışmadı"; exit 1 }
 
-      - name: Inno Setup
-        if: github.event_name != 'pull_request' && steps.ver.outputs.exists == 'false'
+      - name: Kurulum dosyası
+        if: github.event_name != 'pull_request'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          if ("${{ steps.ver.outputs.exists }}" -eq "true") {
+            gh release download "v$v" --repo "${{ github.repository }}" --pattern "OdooLabelPrint_Setup_*.exe" --dir dist --clobber
+            exit $LASTEXITCODE
+          }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\OdooLabelPrint.iss
+          & $iscc "/DAppVersion=$v" installer\OdooLabelPrint.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Kurulum testi
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $setup = "dist\OdooLabelPrint_Setup_${{ steps.ver.outputs.version }}.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "OdooLabelPrint"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$dir`"" -PassThru
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); Write-Error "Kurulum zaman aşımı"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Error "Kurulum çıkış kodu: $($p.ExitCode)"; exit 1 }
+          Start-Sleep -Seconds 5
+          Stop-Process -Name OdooLabelPrint -Force -ErrorAction SilentlyContinue
+          $exe = Join-Path $dir "OdooLabelPrint.exe"
+          if (-not (Test-Path $exe)) { Write-Error "Program dosyası yok"; exit 1 }
+          $out = Join-Path $env:RUNNER_TEMP "kurulum_test.pdf"
+          $r = Start-Process $exe -ArgumentList "demo","--out",$out -PassThru
+          if (-not $r.WaitForExit(90000)) { $r.Kill(); Write-Error "Program zaman aşımı"; exit 1 }
+          $log = Join-Path $env:APPDATA "OdooLabelPrint\error.log"
+          if (Test-Path $log) { Get-Content $log }
+          if (-not (Test-Path $out)) { Write-Error "Kurulu program etiket üretemedi"; exit 1 }
+          $u = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -PassThru
+          $u.WaitForExit(120000) | Out-Null
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { Write-Error "Kaldırma başarısız"; exit 1 }
+          Write-Host "Kurulum, çalıştırma ve kaldırma başarılı"
 
       - name: Release
         if: github.event_name != 'pull_request' && steps.ver.outputs.exists == 'false'

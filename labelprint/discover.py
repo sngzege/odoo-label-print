@@ -1,4 +1,3 @@
-"""Odoo etiket şablonunu okuyarak alan eşleştirmesini ve logoları çıkarır."""
 import base64
 import io
 from dataclasses import dataclass, field
