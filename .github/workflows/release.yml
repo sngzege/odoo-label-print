@@ -75,6 +75,21 @@ jobs:
           if (-not ($info -contains "preview=ok")) { Write-Error "Önizleme çalışmadı"; exit 1 }
           if (-not ($info -contains "sumatra=yes")) { Write-Error "Doğrudan yazdırma paketlenmedi"; exit 1 }
 
+      - name: Yazdırma testi
+        shell: pwsh
+        run: |
+          $port = Join-Path $env:RUNNER_TEMP "yazici_cikti.pdf"
+          Add-PrinterPort -Name $port
+          Add-Printer -Name "TestEtiket" -DriverName "Microsoft Print To PDF" -PortName $port
+          $out = Join-Path $env:RUNNER_TEMP "yazdir.pdf"
+          $p = Start-Process -FilePath "dist\OdooLabelPrint\OdooLabelPrint.exe" -ArgumentList "demo","--out",$out,"--send","--printer","TestEtiket" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Error "Yazdırma zaman aşımı"; exit 1 }
+          $log = Join-Path $env:APPDATA "OdooLabelPrint\error.log"
+          if (Test-Path $log) { Get-Content $log }
+          for ($i = 0; $i -lt 30 -and -not (Test-Path $port); $i++) { Start-Sleep -Seconds 1 }
+          if (-not (Test-Path $port)) { Write-Error "Yazıcıya çıktı gitmedi"; exit 1 }
+          Write-Host "Yazıcı çıktısı: $((Get-Item $port).Length) bayt"
+
       - name: Arayüz görüntüsü
         if: always()
         uses: actions/upload-artifact@v4

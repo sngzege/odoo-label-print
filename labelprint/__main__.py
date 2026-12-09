@@ -83,6 +83,10 @@ def cmd_demo(st, args):
     r = renderer(st, tpl)
     pages = r.render_test(args.out) if args.calibration else r.render([(data, 1)], args.out)
     print(f"{pages} sayfa -> {args.out}")
+    if args.send:
+        from .printing import print_pdf
+        target = print_pdf(Path(args.out), st.get("print", "sumatra_path"), args.printer or st.get("print", "printer"))
+        Path(args.out).with_suffix(".printed").write_text(target, encoding="utf-8")
 
 
 def cmd_uicheck(st, args):
@@ -118,6 +122,8 @@ def main(argv=None):
     sp.add_argument("--out", default="demo.pdf")
     sp.add_argument("--image")
     sp.add_argument("--calibration", action="store_true", help="Kalibrasyon etiketi")
+    sp.add_argument("--send", action="store_true", help="Yazıcıya gönder")
+    sp.add_argument("--printer")
     sp.set_defaults(func=cmd_demo)
 
     sp = sub.add_parser("uicheck")
