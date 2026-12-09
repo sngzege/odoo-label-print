@@ -1,6 +1,5 @@
 import math
 from dataclasses import dataclass, field
-from datetime import date
 
 from .odoo import OdooClient, OdooError
 
@@ -160,34 +159,41 @@ def _fmt(value, ftype: str) -> str:
 
 
 class FieldResolver:
-    def __init__(self, client: OdooClient, lot_model: str | None = None):
+    def __init__(self, client: OdooClient, lot_model: str | None = None, strict: bool = True):
         self.client = client
+        self.strict = strict
+        self.errors: list[str] = []
         self.roots = dict(ROOT_MODELS)
         if lot_model is None:
             lot_model = client.fields("stock.move.line").get("lot_id", {}).get("relation", "stock.production.lot")
         self.roots["lot"] = lot_model
 
-    def _walk(self, model: str, ids: set[int], chain: list[str], origin: str) -> dict[int, str]:
+    def check(self, path: str) -> str | None:
+        parts = path.split(".")
+        if parts[0] not in self.roots or len(parts) < 2:
+            return f"Geçersiz alan: {path} (başlangıç: {', '.join(self.roots)})"
+        model = self.roots[parts[0]]
+        for n, fname in enumerate(parts[1:], start=1):
+            meta = self.client.fields(model).get(fname)
+            if meta is None:
+                return f"Alan bulunamadı: {path} ({model}.{fname})"
+            if n < len(parts) - 1:
+                if meta["type"] not in ("many2one", "one2many", "many2many"):
+                    return f"İlişkisel alan değil: {path} ({model}.{fname})"
+                model = meta["relation"]
+        return None
+
+    def _walk(self, model: str, ids: set[int], chain: list[str]) -> dict[int, str]:
         ids = {i for i in ids if i}
         if not ids:
             return {}
         fname = chain[0]
-        meta = self.client.fields(model).get(fname)
-        if meta is None:
-            raise OdooError(f"Alan bulunamadı: {model}.{fname} (config.ini > [fields] {origin})")
+        meta = self.client.fields(model)[fname]
         rows = {r["id"]: r[fname] for r in self.client.read(model, list(ids), [fname])}
         if len(chain) == 1:
             return {i: _fmt(v, meta["type"]) for i, v in rows.items()}
-        if meta["type"] not in ("many2one", "one2many", "many2many"):
-            raise OdooError(f"{model}.{fname} ilişkisel alan değil (config.ini > [fields] {origin})")
-        link: dict[int, int] = {}
-        for i, v in rows.items():
-            if meta["type"] == "many2one":
-                if v:
-                    link[i] = v[0]
-            elif v:
-                link[i] = v[0]
-        sub = self._walk(meta["relation"], set(link.values()), chain[1:], origin)
+        link = {i: v[0] for i, v in rows.items() if v}
+        sub = self._walk(meta["relation"], set(link.values()), chain[1:])
         return {i: sub.get(link[i], "") for i in rows if i in link}
 
     def resolve(self, lines: list[LabelLine], field_paths: dict[str, list[str]]) -> list[dict]:
@@ -200,25 +206,23 @@ class FieldResolver:
         }
         for key, alternatives in field_paths.items():
             for path in alternatives:
-                parts = path.split(".")
-                root = parts[0]
-                if root not in self.roots or len(parts) < 2:
-                    raise OdooError(
-                        f"Geçersiz alan yolu: '{path}' (config.ini > [fields] {key}). "
-                        f"Başlangıç: {', '.join(self.roots)}"
-                    )
+                err = self.check(path)
+                if err:
+                    if self.strict:
+                        raise OdooError(err)
+                    if err not in self.errors:
+                        self.errors.append(err)
+                    continue
                 pending = [i for i, d in enumerate(data) if not d.get(key)]
                 if not pending:
                     break
-                ids = {root_ids[root][i] for i in pending}
-                values = self._walk(self.roots[root], ids, parts[1:], key)
+                parts = path.split(".")
+                ids = {root_ids[parts[0]][i] for i in pending}
+                values = self._walk(self.roots[parts[0]], ids, parts[1:])
                 for i in pending:
-                    rid = root_ids[root][i]
+                    rid = root_ids[parts[0]][i]
                     if rid and values.get(rid):
                         data[i][key] = values[rid]
             for d in data:
                 d.setdefault(key, "")
-        today = date.today()
-        for d in data:
-            d["date"] = today
         return data

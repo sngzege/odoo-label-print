@@ -6,12 +6,12 @@ from datetime import date
 from pathlib import Path
 
 from .odoo import OdooClient, OdooError
-from .settings import Settings, user_dir
+from .settings import Settings
 
 SAMPLE = {
-    "reference": "P-0001", "customer_ref": "C-0001", "description": "Sample Product 50L",
-    "transfer_ref": "WH/OUT/00001", "po": "S00001", "order_ref": "PO-0001",
-    "barcode": "P-0001", "lot": "LOT-0001", "image": "",
+    "product.default_code": "P-0001", "product.name": "Sample Product 50L", "picking.name": "WH/OUT/00001",
+    "picking.group_id": "S00001", "sale.client_order_ref": "PO-0001", "product.barcode": "P-0001",
+    "lot.name": "LOT-0001",
 }
 
 
@@ -27,7 +27,7 @@ def _client(st: Settings, args) -> OdooClient:
 
 def cmd_discover(st, args):
     from .discover import list_templates, scan_template
-    from .service import apply_scan
+    from .service import import_from_odoo
     client = _client(st, args)
     templates = list_templates(client)
     for t in templates:
@@ -38,29 +38,26 @@ def cmd_discover(st, args):
     if tpl is None:
         print("Şablon seçmek için: discover --template <id>")
         return
-    scan = scan_template(client, tpl["id"], user_dir() / "assets")
+    scan = scan_template(client, tpl["id"])
     for s in scan.sections:
         print(f"{s.sequence:<5}{s.name[:44]:<46}{s.path:<45}{s.key or s.image_file}")
-    print("\nEşleştirme:")
-    for k, v in scan.fields.items():
-        print(f"  {k} = {v}")
     if args.apply:
-        apply_scan(st, scan)
-        st.save()
-        print(f"Kaydedildi: {st.path}")
+        name = import_from_odoo(client, st, tpl["id"])
+        print(f"Şablon oluşturuldu: {name}")
 
 
 def cmd_print(st, args):
     from .printing import print_pdf
-    from .service import build_pdf, load_order, temp_path
+    from .service import active_template, build_pdf, load_order, store, temp_path
     client = _client(st, args)
+    tpl = store(st).load(args.template) if args.template else active_template(st)
     info, lines = load_order(client, st, args.code)
     for l in lines:
         if args.one:
             l.copies = 1
         print(f"{l.picking_name:<18}{l.product_code:<18}{l.lot_name:<14}{l.qty:>8g}  x{l.copies}  {l.product_name}")
     out = Path(args.out) if args.out else temp_path(info.sale_name or args.code)
-    pages, missing = build_pdf(client, st, lines, out)
+    pages, missing = build_pdf(client, st, tpl, lines, out)
     print(f"{pages} etiket -> {out}")
     if missing:
         print("Görseli olmayan ürünler: " + ", ".join(missing))
@@ -70,12 +67,26 @@ def cmd_print(st, args):
 
 def cmd_demo(st, args):
     from .service import renderer
-    data = dict(SAMPLE, date=date.today())
-    if args.image:
-        data["image"] = base64.b64encode(Path(args.image).read_bytes()).decode()
-    r = renderer(st)
+    from .template import default_template, split_paths
+    tpl = default_template()
+    data = {}
+    for el in tpl.elements:
+        paths = split_paths(el.get("field", ""))
+        if not paths:
+            continue
+        if paths[0] == "today":
+            data[el["id"]] = date.today()
+        elif el["type"] == "image" and args.image:
+            data[el["id"]] = base64.b64encode(Path(args.image).read_bytes()).decode()
+        else:
+            data[el["id"]] = SAMPLE.get(paths[0], "")
+    r = renderer(st, tpl)
     pages = r.render_test(args.out) if args.calibration else r.render([(data, 1)], args.out)
     print(f"{pages} sayfa -> {args.out}")
+    if args.send:
+        from .printing import print_pdf
+        target = print_pdf(Path(args.out), st.get("print", "sumatra_path"), args.printer or st.get("print", "printer"))
+        Path(args.out).with_suffix(".printed").write_text(target, encoding="utf-8")
 
 
 def cmd_uicheck(st, args):
@@ -95,7 +106,7 @@ def main(argv=None):
     sp = sub.add_parser("discover", help="Odoo etiket şablonunu tarar")
     conn(sp)
     sp.add_argument("--template", help="Şablon id veya adı")
-    sp.add_argument("--apply", action="store_true", help="Sonucu ayarlara kaydet")
+    sp.add_argument("--apply", action="store_true", help="Şablon olarak kaydet")
     sp.set_defaults(func=cmd_discover)
 
     sp = sub.add_parser("print", help="Sipariş veya transfer için etiket PDF'i oluşturur")
@@ -103,6 +114,7 @@ def main(argv=None):
     sp.add_argument("code")
     sp.add_argument("--out")
     sp.add_argument("--one", action="store_true", help="Her satır için 1 etiket")
+    sp.add_argument("--template", help="Şablon adı")
     sp.add_argument("--send", action="store_true", help="Yazıcıya gönder")
     sp.set_defaults(func=cmd_print)
 
@@ -110,6 +122,8 @@ def main(argv=None):
     sp.add_argument("--out", default="demo.pdf")
     sp.add_argument("--image")
     sp.add_argument("--calibration", action="store_true", help="Kalibrasyon etiketi")
+    sp.add_argument("--send", action="store_true", help="Yazıcıya gönder")
+    sp.add_argument("--printer")
     sp.set_defaults(func=cmd_demo)
 
     sp = sub.add_parser("uicheck")

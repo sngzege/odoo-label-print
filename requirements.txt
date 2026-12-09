@@ -2,3 +2,4 @@ reportlab>=4.0
 pillow>=10.0
 keyring>=24.0
 sv-ttk>=2.6
+pypdfium2>=4.20

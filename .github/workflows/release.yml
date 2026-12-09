@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths-ignore: ["**.md"]
   pull_request:
   workflow_dispatch:
@@ -39,7 +39,22 @@ jobs:
           exit 0
 
       - name: PyInstaller
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode --collect-data sv_ttk run.py
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name OdooLabelPrint --collect-submodules keyring --collect-submodules reportlab.pdfbase --collect-submodules reportlab.graphics.barcode --collect-data sv_ttk --collect-all pypdfium2 --collect-all pypdfium2_raw run.py
+
+      - name: SumatraPDF
+        shell: pwsh
+        run: |
+          $v = "3.6.1"
+          $dst = "dist\OdooLabelPrint\SumatraPDF"
+          New-Item -ItemType Directory -Force $dst | Out-Null
+          Invoke-WebRequest "https://www.sumatrapdfreader.org/dl/rel/$v/SumatraPDF-$v-64.zip" -OutFile sumatra.zip
+          Expand-Archive sumatra.zip -DestinationPath sumatra_tmp -Force
+          $exe = Get-ChildItem sumatra_tmp -Filter "SumatraPDF*.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { Write-Error "SumatraPDF bulunamadı"; exit 1 }
+          Copy-Item $exe.FullName "$dst\SumatraPDF.exe"
+          Invoke-WebRequest "https://www.gnu.org/licenses/gpl-3.0.txt" -OutFile "$dst\COPYING.txt"
+          Set-Content "$dst\README.txt" "SumatraPDF $v, GPLv3. Kaynak: https://github.com/sumatrapdfreader/sumatrapdf"
+          (Get-FileHash "$dst\SumatraPDF.exe" -Algorithm SHA256).Hash
 
       - name: Paket kontrolü
         shell: pwsh
@@ -55,18 +70,36 @@ jobs:
           if (-not $u.WaitForExit(90000)) { $u.Kill(); Write-Error "Arayüz zaman aşımı"; exit 1 }
           if (Test-Path $log) { Get-Content $log }
           if (-not (Test-Path ($shot -replace '\.png$', '.txt'))) { Write-Error "Arayüz açılmadı"; exit 1 }
-          Get-Content ($shot -replace '\.png$', '.txt')
+          $info = Get-Content ($shot -replace '\.png$', '.txt')
+          $info
+          if (-not ($info -contains "preview=ok")) { Write-Error "Önizleme çalışmadı"; exit 1 }
+          if (-not ($info -contains "sumatra=yes")) { Write-Error "Doğrudan yazdırma paketlenmedi"; exit 1 }
+
+      - name: Yazdırma testi
+        shell: pwsh
+        run: |
+          $port = Join-Path $env:RUNNER_TEMP "yazici_cikti.pdf"
+          Add-PrinterPort -Name $port
+          Add-Printer -Name "TestEtiket" -DriverName "Microsoft Print To PDF" -PortName $port
+          $out = Join-Path $env:RUNNER_TEMP "yazdir.pdf"
+          $p = Start-Process -FilePath "dist\OdooLabelPrint\OdooLabelPrint.exe" -ArgumentList "demo","--out",$out,"--send","--printer","TestEtiket" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Error "Yazdırma zaman aşımı"; exit 1 }
+          $log = Join-Path $env:APPDATA "OdooLabelPrint\error.log"
+          if (Test-Path $log) { Get-Content $log }
+          for ($i = 0; $i -lt 30 -and -not (Test-Path $port); $i++) { Start-Sleep -Seconds 1 }
+          if (-not (Test-Path $port)) { Write-Error "Yazıcıya çıktı gitmedi"; exit 1 }
+          Write-Host "Yazıcı çıktısı: $((Get-Item $port).Length) bayt"
 
       - name: Arayüz görüntüsü
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: arayuz
-          path: arayuz.png
+          path: arayuz*.png
           if-no-files-found: ignore
 
       - name: Kurulum dosyası
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,7 +115,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Kurulum testi
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $setup = "dist\OdooLabelPrint_Setup_${{ steps.ver.outputs.version }}.exe"
@@ -94,6 +127,7 @@ jobs:
           Stop-Process -Name OdooLabelPrint -Force -ErrorAction SilentlyContinue
           $exe = Join-Path $dir "OdooLabelPrint.exe"
           if (-not (Test-Path $exe)) { Write-Error "Program dosyası yok"; exit 1 }
+          if (-not (Test-Path (Join-Path $dir "SumatraPDF\SumatraPDF.exe"))) { Write-Error "SumatraPDF kurulmadı"; exit 1 }
           $out = Join-Path $env:RUNNER_TEMP "kurulum_test.pdf"
           $r = Start-Process $exe -ArgumentList "demo","--out",$out -PassThru
           if (-not $r.WaitForExit(90000)) { $r.Kill(); Write-Error "Program zaman aşımı"; exit 1 }
@@ -107,7 +141,7 @@ jobs:
           Write-Host "Kurulum, çalıştırma ve kaldırma başarılı"
 
       - name: Release
-        if: github.event_name != 'pull_request' && steps.ver.outputs.exists == 'false'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.ver.outputs.exists == 'false'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
